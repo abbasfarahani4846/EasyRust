@@ -9,6 +9,8 @@ import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.net.VpnService;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.util.Log;
 
@@ -22,21 +24,36 @@ public final class EasyVpnService extends VpnService {
     public static final String EXTRA_PORT = "socksPort";
     public static final String EXTRA_ALLOWED = "allowedApps";
     public static final String EXTRA_DISALLOWED = "disallowedApps";
+    public static final String EXTRA_SESSION = "vpnSession";
 
     private static final String TAG = "EasyVpn";
     private static final String CHANNEL_ID = "vpn";
     private static final int NOTIFICATION_ID = 1;
     private static final int MTU = 1500;
 
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private ParcelFileDescriptor tun;
-    private boolean nativeStarted;
+    private volatile boolean nativeStarted;
+    private volatile int watchdogGeneration;
+    private volatile long activeSession;
     private boolean failed;
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent == null || ACTION_STOP.equals(intent.getAction())) {
+        if (intent == null) {
             shutdown(true);
             stopSelf();
+            return START_NOT_STICKY;
+        }
+        if (ACTION_STOP.equals(intent.getAction())) {
+            long session = activeSession;
+            failed = true;
+            shutdown(false);
+            stopForeground(STOP_FOREGROUND_REMOVE);
+            if (session > 0) {
+                Native.onVpnState(session, 6, "");
+            }
+            stopSelfResult(startId);
             return START_NOT_STICKY;
         }
         if (!ACTION_START.equals(intent.getAction())) {
@@ -45,10 +62,16 @@ public final class EasyVpnService extends VpnService {
         }
 
         failed = false;
+        final long session = intent.getLongExtra(EXTRA_SESSION, 0);
         try {
             showForegroundNotification();
             shutdown(false);
-            Native.onVpnState(1, "");
+            final int generation = ++watchdogGeneration;
+            if (session <= 0) {
+                throw new IllegalArgumentException("Invalid VPN session");
+            }
+            activeSession = session;
+            Native.onVpnState(activeSession, 1, "");
 
             int port = intent.getIntExtra(EXTRA_PORT, 0);
             if (port < 1 || port > 65535) {
@@ -96,7 +119,21 @@ public final class EasyVpnService extends VpnService {
                 }
             }
 
-            tun = builder.establish();
+            try {
+                tun = builder.establish();
+            } catch (IllegalStateException first) {
+                // A previous VPN interface can still be tearing down on some
+                // Android builds. Retry once with a freshly prepared service,
+                // rather than leaving all later connection attempts broken.
+                Log.w(TAG, "VPN establish failed; retrying once", first);
+                try {
+                    Thread.sleep(150L);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw interrupted;
+                }
+                tun = builder.establish();
+            }
             if (tun == null) {
                 throw new IllegalStateException("VPN permission revoked or establish failed");
             }
@@ -106,16 +143,53 @@ public final class EasyVpnService extends VpnService {
             if (result != 0) {
                 throw new IllegalStateException("TUN forwarding failed: " + result);
             }
-            Native.onVpnState(2, "");
+            Native.onVpnState(activeSession, 2, "");
+            watchTun(startId, generation, activeSession);
         } catch (Exception error) {
             Log.e(TAG, "VPN startup failed", error);
             failed = true;
             shutdown(false);
             stopForeground(STOP_FOREGROUND_REMOVE);
-            Native.onVpnState(4, error.toString());
-            stopSelf();
+            Native.onVpnState(session, 4, error.toString());
+            stopSelfResult(startId);
         }
         return START_NOT_STICKY;
+    }
+
+    private void watchTun(final int startId, final int generation, final long session) {
+        Thread watchdog = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                while (generation == watchdogGeneration && nativeStarted) {
+                    final String error = Native.takeTunError();
+                    if (error != null) {
+                        mainHandler.post(new Runnable() {
+                            @Override
+                            public void run() {
+                                if (generation != watchdogGeneration || !nativeStarted) {
+                                    return;
+                                }
+                                Log.e(TAG, "TUN worker stopped: " + error);
+                                failed = true;
+                                shutdown(false);
+                                stopForeground(STOP_FOREGROUND_REMOVE);
+                                Native.onVpnState(session, 4, error);
+                                stopSelfResult(startId);
+                            }
+                        });
+                        return;
+                    }
+                    try {
+                        Thread.sleep(200L);
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                }
+            }
+        }, "easyvpn-tun-watchdog");
+        watchdog.setDaemon(true);
+        watchdog.start();
     }
 
     private static Set<String> packages(String csv) {
@@ -168,6 +242,7 @@ public final class EasyVpnService extends VpnService {
     }
 
     private void shutdown(boolean reportIdle) {
+        watchdogGeneration++;
         if (nativeStarted) {
             nativeStarted = false;
             try {
@@ -188,7 +263,11 @@ public final class EasyVpnService extends VpnService {
         if (reportIdle) {
             failed = false;
             stopForeground(STOP_FOREGROUND_REMOVE);
-            Native.onVpnState(0, "");
+            long session = activeSession;
+            activeSession = 0;
+            if (session > 0) {
+                Native.onVpnState(session, 0, "");
+            }
         }
     }
 

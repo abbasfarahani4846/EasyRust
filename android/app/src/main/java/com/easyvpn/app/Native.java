@@ -13,13 +13,18 @@ public final class Native {
 
     public static native void stopTun();
 
-    public static native void onVpnState(int state, String message);
+    /** Returns and clears a fatal TUN worker error, or null while it is running. */
+    public static native String takeTunError();
+
+    public static native void onVpnState(long session, int state, String message);
 
     /** Returns the decoded text, or null when this frame contains no readable QR. */
     public static native String decodeQr(byte[] luma, int width, int height, int rowStride);
 
     /** The Back key was pressed; Rust decides whether to navigate or leave the app. */
     public static native void onBack();
+
+    public static native void onAppForeground(boolean foreground);
 
     /** status: 0 = success, 1 = cancelled, 2 = failure. */
     public static native void onQrResult(int status, String text);

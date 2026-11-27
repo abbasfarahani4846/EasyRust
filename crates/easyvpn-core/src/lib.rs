@@ -3,6 +3,7 @@ pub mod core;
 pub mod download;
 pub mod import;
 pub mod link;
+pub mod netif;
 pub mod ping;
 pub mod profile;
 pub mod rules;

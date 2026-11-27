@@ -28,6 +28,7 @@ public final class MainActivity extends NativeActivity {
     private static final int VPN_PERMISSION_REQUEST = 1;
     private static final int NOTIFICATION_PERMISSION_REQUEST = 2;
     private static volatile MainActivity instance;
+    private static volatile Context applicationContext;
 
     private static final String ACTION_INSTALL_RESULT = "com.easyvpn.app.INSTALL_RESULT";
 
@@ -51,6 +52,7 @@ public final class MainActivity extends NativeActivity {
 
     private boolean awaitingVpnPermission;
     private int pendingPort;
+    private long pendingSession;
     private String pendingAllowed = "";
     private String pendingDisallowed = "";
 
@@ -65,6 +67,7 @@ public final class MainActivity extends NativeActivity {
         }
 
         instance = this;
+        applicationContext = getApplicationContext();
         super.onCreate(savedInstanceState);
 
         IntentFilter filter = new IntentFilter(ACTION_INSTALL_RESULT);
@@ -152,44 +155,50 @@ public final class MainActivity extends NativeActivity {
     }
 
     public static void startVpn(final int port, final String allowed,
-                                final String disallowed) {
+                                final String disallowed, final long session) {
         final MainActivity activity = instance;
         if (activity == null) {
-            Native.onVpnState(4, "Activity is not available");
+            Native.onVpnState(session, 4, "Activity is not available");
             return;
         }
         activity.runOnUiThread(new Runnable() {
             @Override
             public void run() {
-                activity.requestVpn(port, allowed, disallowed);
+                if (activity.isFinishing() || activity.isDestroyed()) {
+                    Native.onVpnState(session, 4, "Activity is not available");
+                    return;
+                }
+                activity.requestVpn(port, allowed, disallowed, session);
             }
         });
     }
 
-    private void requestVpn(int port, String allowed, String disallowed) {
-        if (port < 1 || port > 65535) {
-            Native.onVpnState(4, "Invalid SOCKS port");
+    private void requestVpn(int port, String allowed, String disallowed, long session) {
+        if (port < 1 || port > 65535 || session <= 0) {
+            Native.onVpnState(session, 4, "Invalid SOCKS port or VPN session");
             return;
         }
         pendingPort = port;
+        pendingSession = session;
         pendingAllowed = allowed == null ? "" : allowed;
         pendingDisallowed = disallowed == null ? "" : disallowed;
-        Native.onVpnState(1, "");
         try {
             Intent permission = VpnService.prepare(this);
             if (permission != null) {
+                Native.onVpnState(pendingSession, 5, "");
                 if (!awaitingVpnPermission) {
                     awaitingVpnPermission = true;
                     startActivityForResult(permission, VPN_PERMISSION_REQUEST);
                 }
             } else {
                 awaitingVpnPermission = false;
+                Native.onVpnState(pendingSession, 1, "");
                 launchVpnService();
             }
         } catch (RuntimeException error) {
             awaitingVpnPermission = false;
             pendingPort = 0;
-            Native.onVpnState(4, error.toString());
+            Native.onVpnState(pendingSession, 4, error.toString());
         }
     }
 
@@ -202,8 +211,10 @@ public final class MainActivity extends NativeActivity {
         intent.putExtra(EasyVpnService.EXTRA_PORT, pendingPort);
         intent.putExtra(EasyVpnService.EXTRA_ALLOWED, pendingAllowed);
         intent.putExtra(EasyVpnService.EXTRA_DISALLOWED, pendingDisallowed);
-        pendingPort = 0;
+        intent.putExtra(EasyVpnService.EXTRA_SESSION, pendingSession);
         startForegroundService(intent);
+        pendingPort = 0;
+        pendingSession = 0;
     }
 
     @Override
@@ -219,36 +230,46 @@ public final class MainActivity extends NativeActivity {
         }
         if (resultCode == Activity.RESULT_OK) {
             try {
+                Native.onVpnState(pendingSession, 1, "");
                 launchVpnService();
             } catch (RuntimeException error) {
-                Native.onVpnState(4, error.toString());
+                Native.onVpnState(pendingSession, 4, error.toString());
             }
         } else {
             pendingPort = 0;
-            Native.onVpnState(3, "permission denied");
+            Native.onVpnState(pendingSession, 3, "permission denied");
+            pendingSession = 0;
         }
     }
 
     public static void stopVpn() {
         final MainActivity activity = instance;
         if (activity == null) {
+            stopVpnWithContext(applicationContext);
             return;
         }
         activity.runOnUiThread(new Runnable() {
             @Override
             public void run() {
                 activity.pendingPort = 0;
+                activity.pendingSession = 0;
                 activity.awaitingVpnPermission = false;
-                try {
-                    Intent intent = new Intent(activity, EasyVpnService.class);
-                    intent.setAction(EasyVpnService.ACTION_STOP);
-                    activity.startService(intent);
-                } catch (RuntimeException error) {
-                    Log.e(TAG, "Cannot send VPN stop", error);
-                    Native.onVpnState(4, error.toString());
-                }
+                stopVpnWithContext(activity);
             }
         });
+    }
+
+    private static void stopVpnWithContext(Context context) {
+        if (context == null) {
+            return;
+        }
+        try {
+            // stopService is allowed from the background, unlike starting a
+            // new service with ACTION_STOP on recent Android versions.
+            context.stopService(new Intent(context, EasyVpnService.class));
+        } catch (RuntimeException error) {
+            Log.e(TAG, "Cannot stop VPN", error);
+        }
     }
 
     /** Hands the downloaded APK to the system installer; the user confirms in the system dialog. */
@@ -312,11 +333,26 @@ public final class MainActivity extends NativeActivity {
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        Native.onAppForeground(true);
+    }
+
+    @Override
+    protected void onPause() {
+        Native.onAppForeground(false);
+        super.onPause();
+    }
+
+    @Override
     protected void onDestroy() {
+        // Native teardown must run while the static bridge is still available:
+        // Rust App::drop stops the core and requests VPN shutdown from here.
+        super.onDestroy();
+        unregisterReceiver(installResult);
         if (instance == this) {
             instance = null;
+            applicationContext = null;
         }
-        unregisterReceiver(installResult);
-        super.onDestroy();
     }
 }

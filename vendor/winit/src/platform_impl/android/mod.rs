@@ -287,9 +287,11 @@ impl<T: 'static> EventLoop<T> {
                     warn!("TODO: forward onStop notification to application");
                 },
                 MainEvent::Destroy => {
-                    // XXX: maybe exit mainloop to drop things before being
-                    // killed by the OS?
-                    warn!("TODO: forward onDestroy notification to application");
+                    // NativeActivity waits for the native thread in onDestroy.
+                    // Exit so eframe drops the app and releases the core/VPN
+                    // instead of deadlocking teardown or leaking a live tunnel.
+                    self.running = false;
+                    self.window_target.exit();
                 },
                 MainEvent::InsetsChanged { .. } => {
                     // XXX: how to forward this state to applications?

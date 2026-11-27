@@ -2,12 +2,12 @@ use crate::profile::{CoreKind, Profile, Protocol, ProxyMode, Settings};
 use anyhow::{bail, Context, Result};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, TcpListener, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const LOG_CAPACITY: usize = 1000;
 type LogBuffer = Arc<Mutex<VecDeque<String>>>;
@@ -146,6 +146,27 @@ fn check_ports(kind: CoreKind, p: &Profile, s: &Settings) -> Result<()> {
         check_port(listen, http)?;
     }
     check_port("127.0.0.1", stats)
+}
+
+fn startup_addresses(kind: CoreKind, p: &Profile, s: &Settings) -> Result<Vec<SocketAddr>> {
+    if kind.is_tunnel() || p.protocol == Some(Protocol::Custom) {
+        return Ok(Vec::new());
+    }
+    let ip = if s.allow_lan || matches!(s.listen.trim_matches(['[', ']']), "0.0.0.0" | "::") {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    } else {
+        match s.listen.trim_matches(['[', ']']).parse::<IpAddr>() {
+            Ok(ip) => ip,
+            // Hostnames were already resolved by the port preflight. They are
+            // valid; just skip the optional fast-path instead of rejecting them.
+            Err(_) => return Ok(Vec::new()),
+        }
+    };
+    let mut ports = vec![s.mixed_port];
+    if kind == CoreKind::Xray {
+        ports.push(s.mixed_port.checked_add(1).context("HTTP port overflows u16")?);
+    }
+    Ok(ports.into_iter().map(|port| SocketAddr::new(ip, port)).collect())
 }
 
 fn push_log(logs: &LogBuffer, line: String) {
@@ -331,14 +352,27 @@ fn resolve_tun_server(host: &str, port: u16) -> Result<Vec<IpAddr>> {
     if host.is_empty() {
         bail!("Cannot resolve Xray server before starting TUN: server hostname is empty");
     }
-    let addresses = (host, port).to_socket_addrs().with_context(|| {
-        format!(
-            "Cannot resolve Xray server '{host}' before starting TUN — check the server hostname and your DNS connection"
+    let display_host = host.to_owned();
+    let resolve_host = display_host.clone();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let result = (resolve_host.as_str(), port)
+            .to_socket_addrs()
+            .with_context(|| {
+                format!(
+                    "Cannot resolve Xray server '{resolve_host}' before starting TUN — check the server hostname and your DNS connection"
+                )
+            })
+            .map(|addresses| addresses.map(|address| address.ip()).collect::<Vec<_>>());
+        let _ = sender.send(result);
+    });
+    let addresses = receiver.recv_timeout(Duration::from_secs(8)).map_err(|_| {
+        anyhow::anyhow!(
+            "Cannot resolve Xray server '{display_host}' before starting TUN: DNS lookup timed out"
         )
-    })?;
+    })??;
     let mut ips = Vec::new();
-    for address in addresses {
-        let ip = address.ip();
+    for ip in addresses {
         if !ips.contains(&ip) {
             ips.push(ip);
         }
@@ -392,12 +426,19 @@ impl CoreProcess {
         let run_dir = run_directory(kind.name());
         cleanup_orphan(&run_dir.join("pid"))?;
         check_ports(kind, p, s)?;
-        Self::spawn_config(kind, p, &text, &run_dir)
+        let readiness = startup_addresses(kind, p, s)?;
+        Self::spawn_config(kind, p, &text, &run_dir, &readiness)
     }
 
     /// Shared spawn path for normal cores and the isolated TUN helper.
     /// Caller performs mode, orphan and port checks before writing any files.
-    fn spawn_config(kind: CoreKind, p: &Profile, text: &str, run_dir: &Path) -> Result<Self> {
+    fn spawn_config(
+        kind: CoreKind,
+        p: &Profile,
+        text: &str,
+        run_dir: &Path,
+        readiness: &[SocketAddr],
+    ) -> Result<Self> {
         std::fs::create_dir_all(run_dir).context("creating core run directory")?;
         let run_dir = std::path::absolute(run_dir).context("resolving run directory")?;
         let config_path = run_dir.join(crate::config::file_name(kind));
@@ -477,16 +518,35 @@ impl CoreProcess {
             read_logs(stderr, Arc::clone(&process.logs));
         }
 
-        thread::sleep(Duration::from_millis(800));
-        if let Some(status) = process.child.try_wait().context("checking core startup")? {
-            thread::sleep(Duration::from_millis(50));
-            bail!(
-                "{} exited during startup ({status}):\n{}",
-                kind.name(),
-                process.logs().join("\n")
-            );
-        }
+        process.wait_until_ready(readiness)?;
         Ok(process)
+    }
+
+    fn wait_until_ready(&mut self, readiness: &[SocketAddr]) -> Result<()> {
+        let started = Instant::now();
+        loop {
+            if let Some(status) = self.child.try_wait().context("checking core startup")? {
+                thread::sleep(Duration::from_millis(50));
+                bail!(
+                    "{} exited during startup ({status}):\n{}",
+                    self.kind.name(),
+                    self.logs().join("\n")
+                );
+            }
+            if !readiness.is_empty()
+                && readiness.iter().all(|address| {
+                    TcpStream::connect_timeout(address, Duration::from_millis(20)).is_ok()
+                })
+            {
+                return Ok(());
+            }
+            if started.elapsed() >= Duration::from_millis(800) {
+                // Some cores open their listeners lazily. The connectivity probe
+                // keeps retrying, so a live but slow core need not delay startup longer.
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
     }
 
     pub fn kind(&self) -> CoreKind {
@@ -558,10 +618,10 @@ impl Connection {
         }
 
         let helper_dir = run_directory("sing-box-tun");
-        // Remove a previous helper before resolving the server or starting the
-        // main core: stale TUN routes could otherwise trap bootstrap DNS too.
+        // Always remove a previous helper, even when the next profile uses a
+        // different core/mode. Its stale routes could otherwise capture traffic.
+        cleanup_orphan(&helper_dir.join("pid"))?;
         let server_ips = if needs_helper {
-            cleanup_orphan(&helper_dir.join("pid"))?;
             resolve_tun_server(&p.address, p.port)?
         } else {
             Vec::new()
@@ -576,7 +636,7 @@ impl Connection {
                 &crate::config::singbox::tun_helper(s, s.mixed_port, &p.address, &server_ips),
             )?;
             connection.helper = Some(
-                CoreProcess::spawn_config(CoreKind::SingBox, p, &config, &helper_dir)
+                CoreProcess::spawn_config(CoreKind::SingBox, p, &config, &helper_dir, &[])
                     .context("starting sing-box TUN helper")?,
             );
         }
@@ -820,6 +880,32 @@ mod tests {
             }
         }
         bail!("Free-port preflight did not succeed after 10 attempts")
+    }
+
+    #[test]
+    fn startup_readiness_uses_actual_proxy_ports_and_loopback() -> Result<()> {
+        let p = Profile { protocol: Some(Protocol::Vless), ..Profile::default() };
+        let s = Settings { mixed_port: 12345, ..Settings::default() };
+        assert_eq!(
+            startup_addresses(CoreKind::Xray, &p, &s)?,
+            vec![
+                "127.0.0.1:12345".parse().expect("SOCKS address"),
+                "127.0.0.1:12346".parse().expect("HTTP address"),
+            ]
+        );
+        assert_eq!(
+            startup_addresses(CoreKind::SingBox, &p, &s)?,
+            vec!["127.0.0.1:12345".parse().expect("mixed address")]
+        );
+        let custom = Profile { protocol: Some(Protocol::Custom), ..Profile::default() };
+        assert!(startup_addresses(CoreKind::Xray, &custom, &s)?.is_empty());
+        assert!(startup_addresses(CoreKind::OpenVpn, &p, &s)?.is_empty());
+        let ipv6 = Settings { listen: "::1".into(), ..s };
+        assert_eq!(
+            startup_addresses(CoreKind::SingBox, &p, &ipv6)?,
+            vec!["[::1]:12345".parse().expect("IPv6 address")]
+        );
+        Ok(())
     }
 
     #[test]

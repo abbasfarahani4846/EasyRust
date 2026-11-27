@@ -66,9 +66,15 @@ pub fn build_with(p: &Profile, s: &Settings, entries: &RuleEntries) -> Result<Va
     if legacy {
         direct_domains.push("domain:ir".into());
     }
+    let backup_remote = if s.remote_dns.contains("1.1.1.1") || s.remote_dns.contains("cloudflare") {
+        "https://8.8.8.8/dns-query"
+    } else {
+        "https://1.1.1.1/dns-query"
+    };
     let servers = json!([
         {"address":s.direct_dns,"domains":direct_domains,"skipFallback":true},
-        {"address":s.remote_dns}
+        {"address":s.remote_dns},
+        {"address":backup_remote}
     ]);
     let sniffing = json!({
         "enabled":true,"destOverride":["http","tls","quic"],"routeOnly":true

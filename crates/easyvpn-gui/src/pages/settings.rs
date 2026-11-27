@@ -94,7 +94,7 @@ pub fn show(app: &mut App, ui: &mut Ui, ctx: &Context) {
                 } else if kind.is_tunnel() {
                     ui.label(RichText::new(openvpn_install_hint()).size(11.0_f32).color(theme::MUTED));
                 } else {
-                    ui.add_enabled_ui(!app.installing && !app.connecting && app.process.is_none(), |ui| {
+                    ui.add_enabled_ui(!app.installing && !app.connecting && !app.has_process(), |ui| {
                         if theme::secondary(ui, &format!("Install {}", kind.name()), false).clicked() { install = Some(kind); }
                     });
                 }
@@ -122,6 +122,44 @@ pub fn show(app: &mut App, ui: &mut Ui, ctx: &Context) {
                 if kind == CoreKind::Xray {
                     ui.label(RichText::new("SOCKS on this port · HTTP on port + 1").size(10.0_f32).color(theme::MUTED));
                 }
+            }
+            if !mobile {
+                theme::divider(ui);
+                let detected = easyvpn_core::netif::active_interface();
+                let ifaces = easyvpn_core::netif::list_interfaces();
+                let current_selection = app.store.settings.default_interface.clone();
+                let is_auto = current_selection.is_none() || current_selection.as_deref() == Some("auto");
+
+                let auto_label = if let Some(ref active) = detected {
+                    format!("Auto · {active}")
+                } else {
+                    "Auto".into()
+                };
+
+                ui.label(RichText::new("Network interface").size(12.0_f32).color(theme::MUTED));
+                ui.horizontal_wrapped(|ui| {
+                    if theme::chip(ui, &auto_label, is_auto).clicked() {
+                        app.store.settings.default_interface = None;
+                    }
+                    for iface in ifaces.iter().filter(|i| !i.is_virtual && !i.is_loopback) {
+                        let is_selected = !is_auto && current_selection.as_deref() == Some(&iface.name);
+                        let status_suffix = if iface.is_up { " (Connected)" } else { " (Off)" };
+                        let chip_text = format!("{}{}", iface.name, status_suffix);
+                        if theme::chip(ui, &chip_text, is_selected).clicked() {
+                            app.store.settings.default_interface = Some(iface.name.clone());
+                        }
+                    }
+                });
+                let locked_info = if is_auto {
+                    if let Some(active) = detected {
+                        format!("Follows network changes automatically · current: {active}")
+                    } else {
+                        "Follows network changes automatically".into()
+                    }
+                } else {
+                    format!("Pinned to: {}", current_selection.unwrap_or_default())
+                };
+                ui.label(RichText::new(locked_info).size(11.0_f32).color(theme::BLUE));
             }
         });
         ui.label(RichText::new("Applies on next connect").size(11.0_f32).color(theme::MUTED));
@@ -184,7 +222,7 @@ pub fn show(app: &mut App, ui: &mut Ui, ctx: &Context) {
                         });
                         if !mobile && !kind.is_tunnel() {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.add_enabled_ui(!app.installing && !app.connecting && app.process.is_none(), |ui| {
+                                ui.add_enabled_ui(!app.installing && !app.connecting && !app.has_process(), |ui| {
                                     if theme::secondary(ui, if installed { "Update" } else { "Install" }, false).clicked() {
                                         install = Some(kind);
                                     }

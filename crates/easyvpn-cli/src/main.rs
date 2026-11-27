@@ -379,9 +379,17 @@ fn set_setting(settings: &mut Settings, key: &str, value: &str) -> Result<()> {
             }
             settings.log_level = value.into();
         }
+        "interface" => {
+            let trimmed = value.trim();
+            settings.default_interface = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            };
+        }
         _ => bail!(
             "unknown setting {key:?}; keys: core, listen, port, routing, mode, \
-             system-proxy, tun, remote-dns, direct-dns, allow-lan, log-level"
+             system-proxy, tun, remote-dns, direct-dns, allow-lan, log-level, interface"
         ),
     }
     Ok(())
@@ -411,6 +419,7 @@ fn print_settings(settings: &Settings) {
     println!("remote-dns: {}", settings.remote_dns);
     println!("direct-dns: {}", settings.direct_dns);
     println!("log-level: {}", settings.log_level);
+    println!("interface: {}", settings.default_interface.as_deref().unwrap_or("auto"));
 }
 
 fn run_rules(store: &mut Store, command: RulesCommand) -> Result<()> {

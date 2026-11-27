@@ -262,6 +262,7 @@ pub struct Settings {
     pub rules: Vec<Rule>,
     pub default_route: DefaultRoute,
     pub bypass: crate::rules::BypassSettings,
+    pub default_interface: Option<String>,
 }
 
 impl Default for Settings {
@@ -281,6 +282,7 @@ impl Default for Settings {
             rules: Vec::new(),
             default_route: DefaultRoute::Proxy,
             bypass: crate::rules::BypassSettings::default(),
+            default_interface: None,
         }
     }
 }

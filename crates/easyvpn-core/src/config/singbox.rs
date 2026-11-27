@@ -30,11 +30,19 @@ pub fn build_with(p: &Profile, s: &Settings, entries: &RuleEntries) -> Result<Va
     ];
     if tun { rules.extend(tun_reject_rules()); }
     append_user_rules(&mut rules, s, tun);
+    // "Auto" must stay dynamic so Wi-Fi/mobile/Ethernet changes do not leave
+    // the core pinned to a dead adapter. Only an explicit user choice is pinned.
+    let iface = s.default_interface.as_deref()
+        .filter(|v| !v.trim().is_empty() && *v != "auto")
+        .map(|v| v.to_owned());
     let mut route = json!({
-        "auto_detect_interface":true,
+        "auto_detect_interface":!cfg!(target_os = "android"),
         "default_domain_resolver":{"server":"direct"},
         "final":super::final_tag(s)
     });
+    if let Some(name) = iface {
+        route["default_interface"] = json!(name);
+    }
     append_bypass(&mut route, &mut rules, s, entries, "sing-box");
     if s.routing != RoutingMode::Global {
         rules.push(json!({"ip_is_private":true,"action":"route","outbound":"direct"}));
@@ -59,12 +67,20 @@ pub fn build_with(p: &Profile, s: &Settings, entries: &RuleEntries) -> Result<Va
     if crate::rules::legacy_iran(s, entries) {
         dns_rules.push(json!({"domain_suffix":["ir"],"action":"route","server":"direct"}));
     }
+    let backup_remote = backup_remote_dns(&s.remote_dns);
+    let tcp_remote = tcp_remote_dns(&s.remote_dns);
+    let dns_servers = vec![
+        dns_server(&s.remote_dns,"remote","proxy")?,
+        dns_server(&s.direct_dns,"direct","direct")?,
+        dns_server(&backup_remote,"remote-backup","proxy")?,
+        dns_server(&tcp_remote,"remote-tcp","proxy")?,
+    ];
+    append_dns_race_rules(&mut dns_rules);
     let mut config = json!({
         "log":{"level":log_level(s)},
         "experimental":{"clash_api":{"external_controller":format!("127.0.0.1:{stats_port}")}},
         "dns":{
-            "servers":[dns_server(&s.remote_dns,"remote","proxy")?,
-                       dns_server(&s.direct_dns,"direct","direct")?],
+            "servers":dns_servers,
             "rules":dns_rules,"final":"remote",
             "strategy":if tun {"ipv4_only"} else {"prefer_ipv4"}
         },
@@ -101,6 +117,31 @@ fn append_user_rules(rules: &mut Vec<Value>, s: &Settings, processes: bool) {
     }
 }
 
+fn backup_remote_dns(primary: &str) -> String {
+    if primary.contains("1.1.1.1") || primary.contains("cloudflare") {
+        "https://8.8.8.8/dns-query".into()
+    } else {
+        "https://1.1.1.1/dns-query".into()
+    }
+}
+
+fn tcp_remote_dns(primary: &str) -> String {
+    if primary.contains("1.1.1.1") || primary.contains("cloudflare") {
+        "tcp://1.1.1.1:53".into()
+    } else {
+        "tcp://8.8.8.8:53".into()
+    }
+}
+
+fn append_dns_race_rules(rules: &mut Vec<Value>) {
+    rules.push(json!({"action":"evaluate","server":"remote","tag":"eval-remote"}));
+    rules.push(json!({"action":"evaluate","server":"remote-backup","tag":"eval-backup"}));
+    rules.push(json!({"action":"evaluate","server":"remote-tcp","tag":"eval-tcp"}));
+    rules.push(json!({"match_response":"eval-remote","action":"route","server":"remote","race":true}));
+    rules.push(json!({"match_response":"eval-backup","action":"route","server":"remote-backup","race":true}));
+    rules.push(json!({"match_response":"eval-tcp","action":"route","server":"remote-tcp","race":true}));
+}
+
 fn append_bypass(
     route: &mut Value,
     rules: &mut Vec<Value>,
@@ -117,13 +158,9 @@ fn append_bypass(
         rules.push(json!({"rule_set":["bypass"],"action":"route","outbound":"direct"}));
     }
     if crate::rules::legacy_iran(s, entries) {
+        // Never make startup depend on a GitHub download. Domain bypass still
+        // works immediately; downloaded bypass sources supply the IP ranges.
         rules.push(json!({"domain_suffix":["ir"],"action":"route","outbound":"direct"}));
-        rules.push(json!({"rule_set":["geoip-ir"],"action":"route","outbound":"direct"}));
-        sets.push(json!({
-            "type":"remote","tag":"geoip-ir","format":"binary",
-            "url":"https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-ir.srs",
-            "download_detour":"proxy"
-        }));
     }
     if !sets.is_empty() { route["rule_set"] = json!(sets); }
 }
@@ -209,14 +246,41 @@ pub fn tun_helper_with(
     }
     rules.extend(tun_reject_rules());
     append_user_rules(&mut rules, s, true);
+    // "Auto" must stay dynamic so Wi-Fi/mobile/Ethernet changes do not leave
+    // the core pinned to a dead adapter. Only an explicit user choice is pinned.
+    let iface = s.default_interface.as_deref()
+        .filter(|v| !v.trim().is_empty() && *v != "auto")
+        .map(|v| v.to_owned());
     let mut route = json!({
-        "final":super::final_tag(s),"auto_detect_interface":true,
+        "final":super::final_tag(s),"auto_detect_interface":!cfg!(target_os = "android"),
         "find_process":true,"default_domain_resolver":{"server":"direct"}
     });
+    if let Some(name) = iface {
+        route["default_interface"] = json!(name);
+    }
     append_bypass(&mut route, &mut rules, s, entries, "sing-box-tun");
     rules.push(json!({"ip_is_private":true,"action":"route","outbound":"direct"}));
     route["rules"] = json!(rules);
-    json!({
+
+    let remote_dns = if s.remote_dns.trim().is_empty() {
+        "https://1.1.1.1/dns-query"
+    } else {
+        s.remote_dns.as_str()
+    };
+    let remote_backup = backup_remote_dns(remote_dns);
+    let remote_tcp = tcp_remote_dns(remote_dns);
+    let servers = vec![
+        dns_server(remote_dns, "remote", "proxy")
+            .unwrap_or_else(|_| json!({"type":"https","tag":"remote","server":"1.1.1.1","detour":"proxy"})),
+        json!({"type":"udp","tag":"direct","server":direct_dns}),
+        dns_server(&remote_backup, "remote-backup", "proxy")
+            .unwrap_or_else(|_| json!({"type":"https","tag":"remote-backup","server":"8.8.8.8","detour":"proxy"})),
+        dns_server(&remote_tcp, "remote-tcp", "proxy")
+            .unwrap_or_else(|_| json!({"type":"tcp","tag":"remote-tcp","server":"1.1.1.1","detour":"proxy"})),
+    ];
+    append_dns_race_rules(&mut dns_rules);
+
+    let config = json!({
         "log":{"level":log_level(s)},
         "inbounds":[inbound],
         "outbounds":[
@@ -224,14 +288,12 @@ pub fn tun_helper_with(
             {"type":"direct","tag":"direct"}
         ],
         "dns":{
-            "servers":[
-                {"type":"https","tag":"remote","server":"1.1.1.1","detour":"proxy"},
-                {"type":"udp","tag":"direct","server":direct_dns}
-            ],
+            "servers":servers,
             "rules":dns_rules,"final":"remote","strategy":"ipv4_only"
         },
         "route":route
-    })
+    });
+    config
 }
 
 fn dns_server(address: &str, tag: &str, detour: &str) -> Result<Value> {
@@ -533,7 +595,7 @@ mod tests {
         assert_eq!(v["dns"]["servers"][1]["type"], "udp");
         assert_eq!(v["dns"]["strategy"], "ipv4_only");
         assert_eq!(v["route"]["default_domain_resolver"]["server"], "direct");
-        assert_eq!(v["route"]["rule_set"][0]["tag"], "geoip-ir");
+        assert!(v["route"].get("rule_set").is_none());
         assert_eq!(v["inbounds"][1]["address"], json!(["172.19.0.1/30"]));
         assert_eq!(v["inbounds"][1]["strict_route"], true);
         for out in v["outbounds"].as_array().expect("outbounds") {
@@ -582,7 +644,6 @@ mod tests {
                 let mut expected = Vec::new();
                 if routing == RoutingMode::BypassIran {
                     expected.push(json!({"domain_suffix":["ir"],"action":"route","outbound":"direct"}));
-                    expected.push(json!({"rule_set":["geoip-ir"],"action":"route","outbound":"direct"}));
                 }
                 if routing != RoutingMode::Global {
                     expected.push(json!({"ip_is_private":true,"action":"route","outbound":"direct"}));
@@ -661,7 +722,7 @@ mod tests {
             let ip = host.trim_matches(['[', ']']).parse().expect("server IP");
             let v = helper(&Settings::default(), 10808, host, &[ip]);
             let rules = v["dns"]["rules"].as_array().expect("DNS rules");
-            assert_eq!(rules.len(), 1);
+            assert_eq!(rules.len(), 7);
             assert!(rules.iter().all(|rule| rule.get("domain").is_none()));
             assert_eq!(rules[0]["server"], "direct");
             assert_eq!(
@@ -854,5 +915,53 @@ mod tests {
             let s = Settings { mixed_port, ..Settings::default() };
             assert!(config(&samples()[0], &s).is_err());
         }
+    }
+
+    #[test]
+    fn singbox_binary_check_if_installed() {
+        let appdata = std::env::var("APPDATA").unwrap_or_default();
+        let exe = std::path::Path::new(&appdata).join("EasyVpn/cores/sing-box/sing-box.exe");
+        if !exe.exists() {
+            return;
+        }
+        let profile = &samples()[1]; // VMess
+        let settings = Settings { mode: ProxyMode::Tun, ..Settings::default() };
+        let cfg = config(profile, &settings).expect("generate config");
+        let temp_dir = std::env::temp_dir();
+        let cfg_path = temp_dir.join("easyvpn_test_singbox_check.json");
+        std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+        let output = std::process::Command::new(&exe)
+            .args(["check", "-c"])
+            .arg(&cfg_path)
+            .output()
+            .expect("run sing-box check");
+        let _ = std::fs::remove_file(&cfg_path);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "sing-box check failed: stdout={}, stderr={}",
+            stdout,
+            stderr
+        );
+
+        // Also test tun_helper
+        let helper_cfg = helper(&settings, 10808, "1.1.1.1", &[]);
+        let helper_path = temp_dir.join("easyvpn_test_singbox_helper_check.json");
+        std::fs::write(&helper_path, serde_json::to_string_pretty(&helper_cfg).unwrap()).unwrap();
+        let output2 = std::process::Command::new(&exe)
+            .args(["check", "-c"])
+            .arg(&helper_path)
+            .output()
+            .expect("run sing-box helper check");
+        let _ = std::fs::remove_file(&helper_path);
+        let stderr2 = String::from_utf8_lossy(&output2.stderr);
+        let stdout2 = String::from_utf8_lossy(&output2.stdout);
+        assert!(
+            output2.status.success(),
+            "sing-box helper check failed: stdout={}, stderr={}",
+            stdout2,
+            stderr2
+        );
     }
 }

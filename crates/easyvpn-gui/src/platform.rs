@@ -9,8 +9,10 @@ use eframe::egui::{self, text::CCursor, text::CCursorRange, *};
 pub enum VpnStatus {
     Idle,
     Starting,
+    AwaitingPermission,
     Running,
     PermissionDenied,
+    Stopped,
     Failed(String),
 }
 
@@ -30,6 +32,10 @@ pub trait Platform: Send + Sync {
     fn vpn_status(&self) -> VpnStatus;
     fn safe_area(&self) -> (f32, f32) {
         (0.0_f32, 0.0_f32)
+    }
+    /// Android may pause egui rendering while the VPN stays active.
+    fn is_foreground(&self) -> bool {
+        true
     }
     fn can_scan_qr(&self) -> bool {
         false

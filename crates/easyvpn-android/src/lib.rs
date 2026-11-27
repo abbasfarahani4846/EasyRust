@@ -8,7 +8,7 @@ mod android {
         jni_sig, jni_str,
         objects::{JByteArray, JClass, JObject, JString},
         refs::Global,
-        sys::{jint, jstring},
+        sys::{jint, jlong, jstring},
         Env, EnvUnowned, JValue, JavaVM,
     };
     use std::{
@@ -16,7 +16,7 @@ mod android {
         panic::{catch_unwind, AssertUnwindSafe},
         path::{Path, PathBuf},
         sync::{
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicBool, AtomicU64, Ordering},
             Arc, Mutex, MutexGuard, OnceLock,
         },
         thread::JoinHandle,
@@ -25,9 +25,14 @@ mod android {
     use winit::platform::android::activity::AndroidApp;
 
     static VPN_STATUS: OnceLock<Mutex<VpnStatus>> = OnceLock::new();
+    static VPN_SESSION: AtomicU64 = AtomicU64::new(0);
     static TUN: OnceLock<Mutex<Option<TunWorker>>> = OnceLock::new();
+    static TUN_CONTROL: OnceLock<Mutex<()>> = OnceLock::new();
+    static TUN_ERROR: OnceLock<Mutex<Option<(u64, String)>>> = OnceLock::new();
+    static TUN_GENERATION: AtomicU64 = AtomicU64::new(0);
     static QR_RESULT: OnceLock<Mutex<Option<std::result::Result<String, String>>>> = OnceLock::new();
     static BACK_PRESSED: AtomicBool = AtomicBool::new(false);
+    static APP_FOREGROUND: AtomicBool = AtomicBool::new(true);
     type Wake = Arc<dyn Fn() + Send + Sync>;
     static WAKE: OnceLock<Mutex<Option<Wake>>> = OnceLock::new();
 
@@ -45,6 +50,10 @@ mod android {
 
     fn set_status(value: VpnStatus) {
         *lock(status()) = value;
+        let callback = lock(wake()).clone();
+        if let Some(callback) = callback {
+            let _ = catch_unwind(AssertUnwindSafe(|| callback()));
+        }
     }
 
     fn qr_result() -> &'static Mutex<Option<std::result::Result<String, String>>> {
@@ -60,10 +69,24 @@ mod android {
         TUN.get_or_init(|| Mutex::new(None))
     }
 
+    fn tun_control() -> &'static Mutex<()> {
+        TUN_CONTROL.get_or_init(|| Mutex::new(()))
+    }
+
+    fn tun_error() -> &'static Mutex<Option<(u64, String)>> {
+        TUN_ERROR.get_or_init(|| Mutex::new(None))
+    }
+
     fn stop_tun() {
+        let _operation = lock(tun_control());
+        // Invalidate late failures before joining. A worker from an old VPN
+        // session must never mark a newer session as failed.
+        TUN_GENERATION.fetch_add(1, Ordering::AcqRel);
+        *lock(tun_error()) = None;
         // Java must keep the borrowed descriptor open until the worker stops.
-        let mut slot = lock(tun_slot());
-        if let Some(worker) = slot.take() {
+        // Do not hold the slot lock while waiting for the worker to finish.
+        let worker = lock(tun_slot()).take();
+        if let Some(worker) = worker {
             worker.cancel.cancel();
             if worker.thread.join().is_err() {
                 log::error!("TUN worker panicked");
@@ -123,6 +146,10 @@ mod android {
     impl Platform for AndroidPlatform {
         fn is_mobile(&self) -> bool {
             true
+        }
+
+        fn is_foreground(&self) -> bool {
+            APP_FOREGROUND.load(Ordering::Acquire)
         }
 
         fn clipboard_get(&self) -> Option<String> {
@@ -223,6 +250,7 @@ mod android {
             if socks_port == 0 {
                 bail!("Invalid SOCKS port");
             }
+            let session = VPN_SESSION.fetch_add(1, Ordering::AcqRel) + 1;
             set_status(VpnStatus::Starting);
             let result = self.with_env(|env, activity| {
                 // Use the retained activity's class loader on Rust threads.
@@ -232,11 +260,12 @@ mod android {
                 env.call_static_method(
                     &class,
                     jni_str!("startVpn"),
-                    jni_sig!("(ILjava/lang/String;Ljava/lang/String;)V"),
+                    jni_sig!("(ILjava/lang/String;Ljava/lang/String;J)V"),
                     &[
                         JValue::Int(i32::from(socks_port)),
                         JValue::Object(&allowed),
                         JValue::Object(&disallowed),
+                        JValue::Long(session as jlong),
                     ],
                 )?;
                 Ok(())
@@ -248,6 +277,8 @@ mod android {
         }
 
         fn stop_vpn(&self) {
+            VPN_SESSION.fetch_add(1, Ordering::AcqRel);
+            set_status(VpnStatus::Idle);
             if let Err(error) = self.with_env(|env, activity| {
                 let class = env.get_object_class(activity)?;
                 env.call_static_method(&class, jni_str!("stopVpn"), jni_sig!("()V"), &[])?;
@@ -435,8 +466,11 @@ mod android {
             .enable_all()
             .build()
             .context("Create TUN runtime")?;
-        let mut slot = lock(tun_slot());
-        if let Some(previous) = slot.take() {
+        let _operation = lock(tun_control());
+        let generation = TUN_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+        *lock(tun_error()) = None;
+        let previous = lock(tun_slot()).take();
+        if let Some(previous) = previous {
             previous.cancel.cancel();
             let _ = previous.thread.join();
         }
@@ -448,17 +482,20 @@ mod android {
                 let result: std::io::Result<usize> = runtime.block_on(
                     tun2proxy::general_run_async(args, mtu as u16, false, worker_cancel.clone()),
                 );
-                if !worker_cancel.is_cancelled() {
+                if !worker_cancel.is_cancelled()
+                    && TUN_GENERATION.load(Ordering::Acquire) == generation
+                {
                     let message = match result {
                         Ok(_) => "TUN forwarding stopped unexpectedly".to_owned(),
                         Err(error) => format!("TUN forwarding failed: {error}"),
                     };
                     log::error!("{message}");
+                    *lock(tun_error()) = Some((generation, message.clone()));
                     set_status(VpnStatus::Failed(message));
                 }
             })
             .context("Spawn TUN worker")?;
-        *slot = Some(TunWorker { cancel, thread });
+        *lock(tun_slot()) = Some(TunWorker { cancel, thread });
         Ok(())
     }
 
@@ -499,15 +536,40 @@ mod android {
     }
 
     /// # Safety
+    /// Called by Java's service watchdog with a live JNI environment.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn Java_com_easyvpn_app_Native_takeTunError(
+        mut env: EnvUnowned<'_>,
+        _class: JClass<'_>,
+    ) -> jstring {
+        env.with_env(|env: &mut Env| -> jni::errors::Result<jstring> {
+            match lock(tun_error()).take() {
+                Some((generation, error))
+                    if generation == TUN_GENERATION.load(Ordering::Acquire) =>
+                {
+                    Ok(env.new_string(error)?.into_raw())
+                }
+                Some(_) => Ok(std::ptr::null_mut()),
+                None => Ok(std::ptr::null_mut()),
+            }
+        }).resolve::<jni::errors::LogErrorAndDefault>()
+    }
+
+    /// # Safety
     /// Java supplies valid local references for this invocation.
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn Java_com_easyvpn_app_Native_onVpnState(
         mut env: EnvUnowned<'_>,
         _class: JClass<'_>,
+        session: jlong,
         state: jint,
         message: JString<'_>,
     ) {
         env.with_env(|env: &mut Env| -> jni::errors::Result<()> {
+            if session <= 0 || session as u64 != VPN_SESSION.load(Ordering::Acquire) {
+                log::debug!("Ignoring stale Android VPN callback for session {session}");
+                return Ok(());
+            }
             let message = if message.as_raw().is_null() {
                 String::new()
             } else {
@@ -517,9 +579,12 @@ mod android {
                 0 => VpnStatus::Idle,
                 1 => VpnStatus::Starting,
                 2 => {
-                    let mut current = lock(status());
-                    if !matches!(*current, VpnStatus::Failed(_)) {
-                        *current = VpnStatus::Running;
+                    let running = {
+                        let current = lock(status());
+                        !matches!(*current, VpnStatus::Failed(_))
+                    };
+                    if running {
+                        set_status(VpnStatus::Running);
                     }
                     return Ok(());
                 }
@@ -529,6 +594,8 @@ mod android {
                 } else {
                     message
                 }),
+                5 => VpnStatus::AwaitingPermission,
+                6 => VpnStatus::Stopped,
                 other => {
                     log::warn!("Unknown Android VPN state: {other}");
                     return Ok(());
@@ -584,6 +651,21 @@ mod android {
     ) {
         BACK_PRESSED.store(true, Ordering::Release);
         // Clone out of the lock so the callback never runs while it is held.
+        let callback = lock(wake()).clone();
+        if let Some(callback) = callback {
+            let _ = catch_unwind(AssertUnwindSafe(|| callback()));
+        }
+    }
+
+    /// # Safety
+    /// Java supplies a valid JNI environment and class.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn Java_com_easyvpn_app_Native_onAppForeground(
+        _env: EnvUnowned<'_>,
+        _class: JClass<'_>,
+        foreground: jni::sys::jboolean,
+    ) {
+        APP_FOREGROUND.store(foreground, Ordering::Release);
         let callback = lock(wake()).clone();
         if let Some(callback) = callback {
             let _ = catch_unwind(AssertUnwindSafe(|| callback()));

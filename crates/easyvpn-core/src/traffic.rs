@@ -6,7 +6,14 @@
 use crate::{CoreKind, Profile, Protocol, Settings};
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
-use std::time::{Duration, Instant};
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
 
 /// Loopback port of the core's stats endpoint.
 pub fn stats_port(s: &Settings) -> u16 {
@@ -109,32 +116,82 @@ const PROBE_SITES: [(&str, u16); 5] = [
 /// Real connectivity test using a new connection on every call.
 ///
 /// `None` tests the OS route, which is required to verify a full-device tunnel.
-/// The timeout is ureq's overall deadline for each site; the sites are tried in
-/// order and the first one that answers correctly proves connectivity. Hung
-/// sites stop the walk after three timeouts so a dead link fails in bounded time.
+/// The first endpoint gets a short head start. Fallbacks then run concurrently,
+/// so one blocked or hung site cannot multiply the caller's timeout. The whole
+/// operation has one deadline and returns as soon as any site proves connectivity.
 pub fn probe(via: Option<&str>, timeout: Duration) -> Result<Duration> {
+    probe_sites(via, timeout, &PROBE_SITES, Duration::from_millis(200))
+}
+
+fn probe_sites(
+    via: Option<&str>,
+    timeout: Duration,
+    sites: &[(&str, u16)],
+    stagger: Duration,
+) -> Result<Duration> {
+    anyhow::ensure!(!sites.is_empty(), "no connectivity test sites configured");
     let agent = request_agent(via, timeout)?;
     let started = Instant::now();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let (sender, receiver) = mpsc::channel();
+
+    for (index, (url, expected)) in sites.iter().copied().enumerate() {
+        let agent = agent.clone();
+        let sender = sender.clone();
+        let cancelled = Arc::clone(&cancelled);
+        let url = url.to_owned();
+        thread::spawn(move || {
+            let mut delay = stagger.saturating_mul(index as u32);
+            while !delay.is_zero() {
+                if cancelled.load(Ordering::Acquire) {
+                    return;
+                }
+                let slice = delay.min(Duration::from_millis(20));
+                thread::sleep(slice);
+                delay = delay.saturating_sub(slice);
+            }
+            if cancelled.load(Ordering::Acquire) {
+                return;
+            }
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return;
+            }
+            let result = agent
+                .get(&url)
+                .timeout(remaining)
+                .set("Cache-Control", "no-cache")
+                .set("Connection", "close")
+                .call()
+                .map_err(anyhow::Error::from)
+                .and_then(|response| validate_probe_status(response.status(), expected))
+                .map(|()| started.elapsed())
+                .map_err(|error| error.context(url.clone()));
+            if result.is_ok() {
+                cancelled.store(true, Ordering::Release);
+            }
+            let _ = sender.send(result);
+        });
+    }
+    drop(sender);
+
     let mut last_error = None;
-    for (url, expected) in PROBE_SITES {
-        if last_error.is_some() && started.elapsed() >= timeout * 3 {
+    for _ in 0..sites.len() {
+        let Some(remaining) = timeout.checked_sub(started.elapsed()) else {
             break;
-        }
-        let result = agent
-            .get(url)
-            .set("Cache-Control", "no-cache")
-            .set("Connection", "close")
-            .call()
-            .map_err(anyhow::Error::from)
-            .and_then(|response| validate_probe_status(response.status(), expected));
-        match result {
-            Ok(()) => return Ok(started.elapsed()),
-            Err(error) => last_error = Some(error.context(url)),
+        };
+        match receiver.recv_timeout(remaining) {
+            Ok(Ok(elapsed)) => return Ok(elapsed),
+            Ok(Err(error)) => last_error = Some(error),
+            Err(mpsc::RecvTimeoutError::Timeout) => break,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
-    Err(last_error
-        .expect("PROBE_SITES is not empty")
-        .context(format!("connectivity test failed on all {} sites", PROBE_SITES.len())))
+    cancelled.store(true, Ordering::Release);
+    Err(last_error.unwrap_or_else(|| {
+        anyhow::anyhow!("connectivity test timed out after {} ms", timeout.as_millis())
+    })
+    .context(format!("connectivity test failed on all {} sites", sites.len())))
 }
 
 fn validate_probe_status(status: u16, expected: u16) -> Result<()> {
@@ -215,6 +272,42 @@ mod tests {
     fn invalid_probe_options_fail_without_network_access() {
         assert!(probe(None, Duration::ZERO).is_err());
         assert!(request_agent(Some("not a proxy URL"), Duration::from_secs(1)).is_err());
+    }
+
+    #[test]
+    fn fallback_probe_does_not_wait_for_a_hung_primary() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+        };
+
+        let serve = |delay| {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind probe server");
+            let url = format!("http://{}/generate_204", listener.local_addr().expect("address"));
+            thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut request = [0_u8; 1024];
+                    let _ = stream.read(&mut request);
+                    thread::sleep(delay);
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            });
+            url
+        };
+        let slow = serve(Duration::from_secs(2));
+        let fast = serve(Duration::ZERO);
+        let sites = [(slow.as_str(), 204), (fast.as_str(), 204)];
+        let started = Instant::now();
+        let result = probe_sites(
+            None,
+            Duration::from_millis(750),
+            &sites,
+            Duration::from_millis(25),
+        );
+        assert!(result.is_ok(), "{result:?}");
+        assert!(started.elapsed() < Duration::from_millis(700));
     }
 
     #[test]
