@@ -13,11 +13,11 @@ use clap::{Parser, Subcommand};
 use easyvpn_core::{
     config,
     core::{self, Connection as CoreConnection},
-    download, import, link, ping,
+    download, import, link, ping, privacy,
     rules::{self, BypassSource, SourceFormat},
     store::{self, Store},
-    subscription, sysproxy, CoreKind, DefaultRoute, Profile, Protocol, ProxyMode, RoutingMode,
-    Rule, RuleAction, RuleKind, Settings,
+    subscription, sysproxy, traffic, CoreKind, DefaultRoute, Profile, Protocol, ProxyMode,
+    RoutingMode, Rule, RuleAction, RuleKind, Settings,
 };
 
 #[derive(Parser)]
@@ -387,9 +387,13 @@ fn set_setting(settings: &mut Settings, key: &str, value: &str) -> Result<()> {
                 Some(trimmed.to_owned())
             };
         }
+        "spoof-timezone" => settings.privacy.spoof_timezone = parse_switch(value)?,
+        "spoof-gps" => settings.privacy.spoof_gps = parse_switch(value)?,
+        "block-webrtc" => settings.privacy.block_webrtc = parse_switch(value)?,
         _ => bail!(
             "unknown setting {key:?}; keys: core, listen, port, routing, mode, \
-             system-proxy, tun, remote-dns, direct-dns, allow-lan, log-level, interface"
+             system-proxy, tun, remote-dns, direct-dns, allow-lan, log-level, interface, \
+             spoof-timezone, spoof-gps, block-webrtc"
         ),
     }
     Ok(())
@@ -420,6 +424,9 @@ fn print_settings(settings: &Settings) {
     println!("direct-dns: {}", settings.direct_dns);
     println!("log-level: {}", settings.log_level);
     println!("interface: {}", settings.default_interface.as_deref().unwrap_or("auto"));
+    println!("spoof-timezone: {}", if settings.privacy.spoof_timezone { "on" } else { "off" });
+    println!("spoof-gps: {}", if settings.privacy.spoof_gps { "on" } else { "off" });
+    println!("block-webrtc: {}", if settings.privacy.block_webrtc { "on" } else { "off" });
 }
 
 fn run_rules(store: &mut Store, command: RulesCommand) -> Result<()> {
@@ -791,6 +798,18 @@ fn connect(kind: CoreKind, profile: &Profile, settings: &Settings) -> Result<()>
     if settings.mode == ProxyMode::Tun && !core::is_elevated() {
         bail!("TUN mode needs Administrator/root");
     }
+    // A second VPN/proxy client commonly holds the default ports; use the next
+    // free one for this session instead of failing.
+    let mut settings = settings.clone();
+    let configured_port = settings.mixed_port;
+    settings.mixed_port = core::resolve_mixed_port(kind, profile, &settings)?;
+    if settings.mixed_port != configured_port {
+        eprintln!(
+            "Local port {configured_port} is busy; using {} for this session.",
+            settings.mixed_port
+        );
+    }
+    let settings = &settings;
 
     let custom = profile.protocol == Some(Protocol::Custom);
     if kind.is_tunnel() {
@@ -836,6 +855,30 @@ fn connect(kind: CoreKind, profile: &Profile, settings: &Settings) -> Result<()>
         sysproxy::enable(host, port).context("enabling system proxy")?;
     }
 
+    let privacy_bridge = privacy::PrivacyBridge::start(privacy::DEFAULT_BRIDGE_PORT)
+        .ok()
+        .map(Arc::new);
+    if let Some(ref bridge) = privacy_bridge {
+        bridge.update(true, &settings.privacy, None);
+        let bridge_port = bridge.port();
+        let privacy_settings = settings.privacy.clone();
+        let proxy_url = if settings.mode == ProxyMode::Tun || kind.is_tunnel() {
+            None
+        } else {
+            traffic::local_http_proxy(kind, profile, settings)
+        };
+        eprintln!(
+            "Privacy bridge active at http://127.0.0.1:{bridge_port}/privacy (OS clock & GPS untouched)."
+        );
+        let worker_bridge = Arc::clone(bridge);
+        thread::spawn(move || {
+            thread::sleep(Duration::from_secs(2));
+            if let Ok(info) = traffic::public_ip(proxy_url.as_deref()) {
+                worker_bridge.update(true, &privacy_settings, Some(&info));
+            }
+        });
+    }
+
     eprintln!(
         "Connected using {} to {}. Press Ctrl+C to disconnect.",
         kind.name(),
@@ -857,6 +900,7 @@ fn connect(kind: CoreKind, profile: &Profile, settings: &Settings) -> Result<()>
         }
         thread::sleep(Duration::from_millis(100));
     }
+    drop(privacy_bridge);
     drop(connection);
     eprintln!("Disconnected.");
     Ok(())

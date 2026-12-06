@@ -33,6 +33,7 @@ mod android {
     static QR_RESULT: OnceLock<Mutex<Option<std::result::Result<String, String>>>> = OnceLock::new();
     static BACK_PRESSED: AtomicBool = AtomicBool::new(false);
     static APP_FOREGROUND: AtomicBool = AtomicBool::new(true);
+    static QUICK_CONNECT: AtomicBool = AtomicBool::new(false);
     type Wake = Arc<dyn Fn() + Send + Sync>;
     static WAKE: OnceLock<Mutex<Option<Wake>>> = OnceLock::new();
 
@@ -152,6 +153,10 @@ mod android {
             APP_FOREGROUND.load(Ordering::Acquire)
         }
 
+        fn take_quick_connect(&self) -> bool {
+            QUICK_CONNECT.swap(false, Ordering::AcqRel)
+        }
+
         fn clipboard_get(&self) -> Option<String> {
             self.with_env(|env, activity| {
                 let service = env.new_string("clipboard")?;
@@ -246,9 +251,19 @@ mod android {
 
         fn open_folder(&self, _path: &Path) {}
 
-        fn start_vpn(&self, socks_port: u16, allowed: &[String], disallowed: &[String]) -> Result<()> {
-            if socks_port == 0 {
-                bail!("Invalid SOCKS port");
+        #[allow(clippy::too_many_arguments)]
+        fn start_vpn(
+            &self,
+            socks_port: u16,
+            allowed: &[String],
+            disallowed: &[String],
+            server: &str,
+            detail: &str,
+            core: &str,
+            stats_port: u16,
+        ) -> Result<()> {
+            if socks_port == 0 || stats_port == 0 {
+                bail!("Invalid SOCKS or statistics port");
             }
             let session = VPN_SESSION.fetch_add(1, Ordering::AcqRel) + 1;
             set_status(VpnStatus::Starting);
@@ -257,14 +272,21 @@ mod android {
                 let class = env.get_object_class(activity)?;
                 let allowed = env.new_string(allowed.join(","))?;
                 let disallowed = env.new_string(disallowed.join(","))?;
+                let server = env.new_string(server)?;
+                let detail = env.new_string(detail)?;
+                let core = env.new_string(core)?;
                 env.call_static_method(
                     &class,
                     jni_str!("startVpn"),
-                    jni_sig!("(ILjava/lang/String;Ljava/lang/String;J)V"),
+                    jni_sig!("(ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;IJ)V"),
                     &[
                         JValue::Int(i32::from(socks_port)),
                         JValue::Object(&allowed),
                         JValue::Object(&disallowed),
+                        JValue::Object(&server),
+                        JValue::Object(&detail),
+                        JValue::Object(&core),
+                        JValue::Int(i32::from(stats_port)),
                         JValue::Long(session as jlong),
                     ],
                 )?;
@@ -666,6 +688,20 @@ mod android {
         foreground: jni::sys::jboolean,
     ) {
         APP_FOREGROUND.store(foreground, Ordering::Release);
+        let callback = lock(wake()).clone();
+        if let Some(callback) = callback {
+            let _ = catch_unwind(AssertUnwindSafe(|| callback()));
+        }
+    }
+
+    /// # Safety
+    /// Java supplies a valid JNI environment and class.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn Java_com_easyvpn_app_Native_onQuickConnect(
+        _env: EnvUnowned<'_>,
+        _class: JClass<'_>,
+    ) {
+        QUICK_CONNECT.store(true, Ordering::Release);
         let callback = lock(wake()).clone();
         if let Some(callback) = callback {
             let _ = catch_unwind(AssertUnwindSafe(|| callback()));

@@ -12,7 +12,7 @@ use std::{
 use anyhow::{Context, Result};
 use easyvpn_core::{
     core::{self, Connection},
-    download, import, link, ping,
+    download, import, link, ping, privacy,
     rules::{self, BypassSource},
     store::{self, Store},
     subscription, sysproxy, traffic, update, CoreKind, DefaultRoute, Profile, Protocol, ProxyMode,
@@ -54,7 +54,7 @@ fn health_transition(state: &ConnState, failures: &mut u8, result: &std::result:
         Ok(rtt_ms) => { *failures = 0; ConnState::Connected { rtt_ms: *rtt_ms } }
         Err(_) => {
             *failures = failures.saturating_add(1);
-            if *failures >= 2 {
+            if *failures >= LOST_AFTER_FAILURES {
                 match state {
                     ConnState::Lost { since } => ConnState::Lost { since: *since },
                     _ => ConnState::Lost { since: now },
@@ -64,6 +64,14 @@ fn health_transition(state: &ConnState, failures: &mut u8, result: &std::result:
     }
 }
 type ProbeResult = std::result::Result<u128, String>;
+// Gentle health probes avoid turning transient Iranian ISP / CDN latency
+// spikes into destructive core restarts that drop every open connection.
+const HEALTH_INTERVAL: Duration = Duration::from_secs(20);
+const HEALTH_TIMEOUT: Duration = Duration::from_secs(8);
+const LOST_AFTER_FAILURES: u8 = 3;
+const RECONNECT_AFTER_FAILURES: u8 = 8;
+const MAX_RECONNECT_ATTEMPTS: u32 = 6;
+const VERIFY_TIMEOUTS: [u64; 4] = [6, 6, 8, 10];
 enum Event {
     Progress(String),
     Installed(std::result::Result<String, String>),
@@ -213,6 +221,38 @@ fn reconnect_delay(attempt: u32) -> Duration {
     };
     Duration::from_secs(seconds)
 }
+fn reconnect_attempt_exhausted(attempt: u32) -> bool {
+    attempt > MAX_RECONNECT_ATTEMPTS
+}
+/// Turn the noisiest core errors into a one-line cause the home screen can show.
+fn connection_hint(logs: &[String]) -> Option<&'static str> {
+    for line in logs.iter().rev().take(80) {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("x509:")
+            || lower.contains("failed to find an available destination")
+            || lower.contains("reality")
+        {
+            return Some(
+                "REALITY/TLS handshake was rejected — the server key may have rotated; update the subscription",
+            );
+        }
+        if lower.contains("invalid user")
+            || lower.contains("unknown user")
+            || lower.contains("authentication failed")
+            || lower.contains("unauthorized")
+        {
+            return Some("the server rejected the account — update the subscription");
+        }
+        if lower.contains("connection refused")
+            || lower.contains("no route to host")
+            || lower.contains("i/o timeout")
+            || lower.contains("connection timed out")
+        {
+            return Some("the server is unreachable — check the address and your network");
+        }
+    }
+    None
+}
 
 struct RestartingGuard<'a>(&'a AtomicBool);
 impl Drop for RestartingGuard<'_> {
@@ -279,7 +319,7 @@ fn mobile_supervisor(
     let route = active_probe_route(true, kind, &profile, &settings);
     let mut failures = 0_u8;
     let mut attempt = 0_u32;
-    let mut next_probe = Instant::now() + Duration::from_secs(5);
+    let mut next_probe = Instant::now() + HEALTH_INTERVAL;
     loop {
         if wait_cancelled(&stop, Duration::from_secs(1)) {
             return;
@@ -297,9 +337,9 @@ fn mobile_supervisor(
             if Instant::now() < next_probe {
                 continue;
             }
-            next_probe = Instant::now() + Duration::from_secs(5);
+            next_probe = Instant::now() + HEALTH_INTERVAL;
             let result = match route.proxy.as_deref() {
-                Some(proxy) => traffic::probe(Some(proxy), Duration::from_secs(3))
+                Some(proxy) => traffic::probe(Some(proxy), HEALTH_TIMEOUT)
                     .map(|rtt| rtt.as_millis()).map_err(|error| format!("{error:#}")),
                 None => Err("No local proxy is available for background health checks".into()),
             };
@@ -312,7 +352,7 @@ fn mobile_supervisor(
                 continue;
             }
             failures = failures.saturating_add(1);
-            if failures < 3 || platform.is_foreground() {
+            if failures < RECONNECT_AFTER_FAILURES || platform.is_foreground() {
                 continue;
             }
         } else if platform.is_foreground() || restarting.load(Ordering::Acquire) {
@@ -361,7 +401,7 @@ fn probe_worker(
         let mut last_error = "Connectivity test failed".to_owned();
         let mut proxy_only_error = None;
         let mut verified = false;
-        for (index, seconds) in [3, 3, 4, 5].into_iter().enumerate() {
+        for (index, seconds) in VERIFY_TIMEOUTS.into_iter().enumerate() {
             // A refused connection fails instantly; give a slow-starting core time to open its port.
             if index > 0 && wait_cancelled(&cancel, Duration::from_millis(1500)) { return; }
             if cancel.load(Ordering::Acquire) { return; }
@@ -390,11 +430,11 @@ fn probe_worker(
         // Android VPN mode has a process-wide supervisor that keeps probing and
         // can restart the core while egui is paused in the background.
         if managed_mobile_health { return; }
-        let interval = Duration::from_secs(5);
+        let interval = HEALTH_INTERVAL;
         let mut next = Instant::now() + interval;
         loop {
             if wait_cancelled(&cancel, next.saturating_duration_since(Instant::now())) { return; }
-            let result = run_probe(&route, Duration::from_secs(3));
+            let result = run_probe(&route, HEALTH_TIMEOUT);
             if cancel.load(Ordering::Acquire) { return; }
             if sender.send(Event::Health(generation, result)).is_err() { return; }
             ctx.request_repaint();
@@ -427,6 +467,7 @@ pub struct App {
     cleanup_generation: Option<u64>,
     retired_generation: Option<u64>,
     queued_connect: bool,
+    quick_hide: bool,
     retry_config: Option<(CoreKind, Profile, Settings)>,
     retry_at: Option<Instant>,
     reconnect_attempt: u32,
@@ -471,6 +512,8 @@ pub struct App {
     pub location: String,
     pub location_detail: String,
     pub location_country_code: String,
+    pub location_info: Option<traffic::IpInfo>,
+    pub privacy_bridge: Option<privacy::PrivacyBridge>,
     pub flags: FlagCache,
     generation: u64,
     telemetry_stop: Option<Arc<AtomicBool>>,
@@ -501,7 +544,7 @@ impl App {
             health_failures: 0, connection_cancel: None, active_config: None,
             pending_vpn: None, platform_vpn_active: false,
             starting_generation: None, cleanup_generation: None, retired_generation: None,
-            queued_connect: false, retry_config: None, retry_at: None, reconnect_attempt: 0,
+            queued_connect: false, quick_hide: false, retry_config: None, retry_at: None, reconnect_attempt: 0,
             installing: false, installing_core: None, install_progress: String::new(),
             importing_files: false, updating_subscriptions: false, updating_ids: Vec::new(),
             queued_subscription_ids: Vec::new(), smart_subscription_ids: Vec::new(), qr_pending: false,
@@ -517,7 +560,10 @@ impl App {
             subscription_name: String::new(), subscription_url: String::new(),
             session_start: None, upload_speed: 0.0_f64, download_speed: 0.0_f64,
             location: "Disconnected".into(), location_detail: String::new(),
-            location_country_code: String::new(), flags: FlagCache::default(),
+            location_country_code: String::new(),
+            location_info: None,
+            privacy_bridge: privacy::PrivacyBridge::start(privacy::DEFAULT_BRIDGE_PORT).ok(),
+            flags: FlagCache::default(),
             generation: 0, telemetry_stop: None, context: cc.egui_ctx.clone(),
         };
         platform::install_clipboard(&cc.egui_ctx, app.platform.clone());
@@ -525,9 +571,45 @@ impl App {
         let wake_ctx = cc.egui_ctx.clone();
         app.platform.set_wake(Arc::new(move || wake_ctx.request_repaint()));
         app.sync_core();
+        app.sync_privacy_bridge();
         if mobile && first_run { app.save(); }
         app.ensure_bypass_country(&cc.egui_ctx);
         app
+    }
+    pub fn sync_privacy_bridge(&self) {
+        if let Some(bridge) = &self.privacy_bridge {
+            let connected = self.conn_state.verified();
+            bridge.update(connected, &self.store.settings.privacy, self.location_info.as_ref());
+        }
+    }
+    pub fn launch_protected_browser(&mut self) {
+        let port = self
+            .privacy_bridge
+            .as_ref()
+            .map(privacy::PrivacyBridge::port)
+            .unwrap_or(privacy::DEFAULT_BRIDGE_PORT);
+        let snap = self
+            .privacy_bridge
+            .as_ref()
+            .map(privacy::PrivacyBridge::snapshot)
+            .unwrap_or_else(|| {
+                privacy::PrivacySnapshot::from_state(
+                    self.conn_state.verified(),
+                    &self.store.settings.privacy,
+                    self.location_info.as_ref(),
+                )
+            });
+        let proxy_url = self.active_config.as_ref().and_then(|(kind, profile, settings)| {
+            if settings.mode == ProxyMode::Local {
+                traffic::local_http_proxy(*kind, profile, settings)
+            } else {
+                None
+            }
+        });
+        match privacy::launch_protected_browser(port, proxy_url.as_deref(), &snap) {
+            Ok(name) => self.status = format!("Launched protected {name}"),
+            Err(error) => self.status = format!("Could not launch protected browser: {error:#}"),
+        }
     }
     pub fn save(&mut self) {
         if let Err(error) = self.store.save() { self.status = format!("Could not save store: {error:#}"); }
@@ -816,10 +898,16 @@ impl App {
         let Some(index) = self.store.subscriptions.iter().position(|s| s.id == id) else { return 0; };
         let selected_key = self.store.selected_profile().filter(|p| p.subscription_id.as_deref() == Some(id))
             .map(|p| (p.name.clone(), p.address.clone()));
+        let last_key = self.store.last_connected_profile().filter(|p| p.subscription_id.as_deref() == Some(id))
+            .map(|p| (p.name.clone(), p.address.clone()));
         let replacements: Vec<_> = updated.profiles.into_iter().filter(|p| p.subscription_id.as_deref() == Some(id)).collect();
         let count = replacements.len();
         if let Some((name, address)) = selected_key {
             self.store.selected = replacements.iter().find(|p| p.name == name && p.address == address).map(|p| p.id.clone());
+        }
+        if let Some((name, address)) = last_key {
+            self.store.last_connected = replacements.iter()
+                .find(|p| p.name == name && p.address == address).map(|p| p.id.clone());
         }
         self.store.profiles.retain(|p| p.subscription_id.as_deref() != Some(id));
         self.store.profiles.extend(replacements);
@@ -844,6 +932,26 @@ impl App {
     }
     pub fn toggle_connection(&mut self, ctx: &egui::Context) {
         if self.connecting || self.has_process() { self.disconnect(); } else { self.connect(ctx); }
+    }
+    fn quick_connect(&mut self, ctx: &egui::Context) {
+        if self.connecting || self.has_process() {
+            return;
+        }
+        let Some(profile) = self.store.last_connected_profile().cloned()
+            .or_else(|| self.store.selected_profile().cloned())
+        else {
+            self.status = "No previous server to reconnect".into();
+            return;
+        };
+        self.store.selected = Some(profile.id);
+        self.sync_core();
+        self.save();
+        self.page = Page::Home;
+        self.connect(ctx);
+        if self.connecting || self.has_process() {
+            // Return to the previous app once the Android VPN is verified.
+            self.quick_hide = true;
+        }
     }
     fn connect(&mut self, ctx: &egui::Context) {
         if self.installing { return; }
@@ -881,6 +989,21 @@ impl App {
         }
         settings.system_proxy = false; settings.tun = false;
         if settings.core.is_tunnel() { settings.mode = ProxyMode::Local; }
+        // Another VPN/proxy client commonly holds the default 10808–10810
+        // trio. Move the whole session to the next free port instead of failing.
+        let configured_port = settings.mixed_port;
+        match core::resolve_mixed_port(settings.core, &profile, &settings) {
+            Ok(port) => settings.mixed_port = port,
+            Err(error) => {
+                let message = format!("{error:#}");
+                self.logs.push(format!("[error] {message}"));
+                self.status = message;
+                self.connecting = false;
+                self.conn_state = ConnState::Failed;
+                self.failed_at = Some(Instant::now());
+                return;
+            }
+        }
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
         self.starting_generation = Some(generation);
@@ -892,6 +1015,13 @@ impl App {
         if self.retry_config.is_none() { self.logs.clear(); self.last_core_logs.clear(); }
         self.location = "Checking…".into();
         self.location_detail.clear(); self.location_country_code.clear(); self.status.clear();
+        if settings.mixed_port != configured_port {
+            self.logs.push(format!(
+                "[warn] Local port {configured_port} is in use by another program; using {} for this connection",
+                settings.mixed_port
+            ));
+            self.status = format!("Port {configured_port} is busy — using {}", settings.mixed_port);
+        }
         let sender = self.sender.clone();
         let owner = self.proxy_owner.clone();
         let ctx = ctx.clone();
@@ -922,7 +1052,8 @@ impl App {
         });
     }
     pub fn disconnect(&mut self) {
-        self.queued_connect = false; self.retry_config = None; self.retry_at = None;
+        self.queued_connect = false; self.quick_hide = false;
+        self.retry_config = None; self.retry_at = None;
         self.reconnect_attempt = 0;
         self.reset_supervisor();
         if self.platform.is_mobile() { self.platform.stop_vpn(); }
@@ -941,15 +1072,32 @@ impl App {
         }
         self.active_config = None; self.session_start = None;
         self.upload_speed = 0.0_f64; self.download_speed = 0.0_f64;
-        self.location = "Disconnected".into(); self.location_detail.clear(); self.location_country_code.clear(); self.status.clear();
+        self.location = "Disconnected".into(); self.location_detail.clear(); self.location_country_code.clear();
+        self.location_info = None;
+        self.sync_privacy_bridge();
+        self.status.clear();
     }
     fn fail_connection(&mut self, error: String) {
         self.logs.push(format!("[error] {error}")); self.disconnect();
         self.conn_state = ConnState::Failed; self.failed_at = Some(Instant::now());
-        self.status = format!("Connection failed: {error} — see Logs");
+        let hint = connection_hint(&self.logs);
+        if let Some(hint) = hint {
+            self.logs.push(format!("[error] Likely cause: {hint}"));
+            self.status = format!("Connection failed: {hint} — see Logs");
+        } else {
+            self.status = format!("Connection failed: {error} — see Logs");
+        }
     }
     fn schedule_reconnect(&mut self, config: (CoreKind, Profile, Settings), reason: &str) {
         let attempt = self.reconnect_attempt.saturating_add(1);
+        if reconnect_attempt_exhausted(attempt) {
+            // Endless reconnect cycles look like a working app that keeps
+            // dropping; surface the failure and let the user retry manually.
+            self.fail_connection(format!(
+                "{reason} — gave up after {MAX_RECONNECT_ATTEMPTS} automatic reconnect attempts"
+            ));
+            return;
+        }
         self.logs.push(format!("[warn] {reason}; reconnecting (attempt {attempt})"));
         self.disconnect();
         self.reconnect_attempt = attempt;
@@ -1006,18 +1154,31 @@ impl App {
         self.retry_config = None; self.retry_at = None; self.queued_connect = false;
         self.session_start = Some(Instant::now());
         self.logs.push(format!("[info] Connection verified: {rtt_ms} ms"));
+        self.sync_privacy_bridge();
         if let Some((kind, profile, settings)) = self.active_config.clone() {
+            if self.store.last_connected.as_deref() != Some(&profile.id) {
+                self.store.last_connected = Some(profile.id.clone());
+                self.save();
+            }
             self.start_telemetry(kind, profile.clone(), settings.clone(), ctx);
             self.start_mobile_supervisor(kind, profile, settings, ctx);
         }
+        if std::mem::take(&mut self.quick_hide) {
+            self.platform.move_to_background();
+        }
     }
     fn begin_platform_vpn(&mut self, rtt_ms: u128) {
-        let Some((_, _, settings)) = &self.active_config else { return; };
+        let Some((kind, profile, settings)) = &self.active_config else { return; };
         let (allowed, disallowed) = android_app_lists(settings);
         let port = settings.mixed_port;
+        let stats_port = settings.mixed_port.saturating_add(2);
+        let server = if profile.name.trim().is_empty() { "VPN".into() } else { profile.name.clone() };
+        let detail = format!("{} · {}", protocol_name(profile.protocol), address(profile));
         self.pending_vpn = Some((Instant::now(), rtt_ms)); self.platform_vpn_active = true;
         self.logs.push("[info] Requesting Android VPN permission and starting VPN".into());
-        if let Err(error) = self.platform.start_vpn(port, &allowed, &disallowed) {
+        if let Err(error) = self.platform.start_vpn(
+            port, &allowed, &disallowed, &server, &detail, kind.name(), stats_port,
+        ) {
             self.fail_connection(format!("Could not start Android VPN: {error:#}"));
         }
     }
@@ -1252,12 +1413,19 @@ impl App {
                 }
                 Event::Health(generation, result) if generation == self.generation => {
                     if self.pending_vpn.is_some() || self.conn_state.busy() { continue; }
+                    // Active proxy traffic proves the tunnel is alive even if a probe timed out under load.
+                    let active_traffic = self.upload_speed > 512.0 || self.download_speed > 512.0;
+                    if result.is_err() && active_traffic && self.conn_state.verified() {
+                        self.health_failures = 0;
+                        continue;
+                    }
                     let was_lost = matches!(self.conn_state, ConnState::Lost { .. });
                     if let Err(error) = &result { self.logs.push(format!("[warn] Health check failed: {error}")); }
                     self.conn_state = health_transition(&self.conn_state, &mut self.health_failures, &result, Instant::now());
                     if !was_lost && matches!(self.conn_state, ConnState::Lost { .. }) {
                         self.location_request = self.location_request.wrapping_add(1); self.location = "Connection lost".into();
-                        self.location_detail.clear(); self.location_country_code.clear();
+                        self.location_detail.clear(); self.location_country_code.clear(); self.location_info = None;
+                        self.sync_privacy_bridge();
                         self.upload_speed = 0.0_f64; self.download_speed = 0.0_f64;
                         self.status = "CONNECTION LOST — retrying; see Logs".into();
                     } else if was_lost && self.conn_state.verified() {
@@ -1268,7 +1436,7 @@ impl App {
                     {
                         self.reconnect_attempt = 0;
                     }
-                    if self.health_failures >= 3 && matches!(self.conn_state, ConnState::Lost { .. }) {
+                    if self.health_failures >= RECONNECT_AFTER_FAILURES && matches!(self.conn_state, ConnState::Lost { .. }) {
                         self.recover_connection("Server did not respond to repeated health checks");
                         continue;
                     }
@@ -1280,9 +1448,31 @@ impl App {
                     match result {
                         Ok(info) => {
                             self.location = format!("{} · {}", info.country_code.to_uppercase(), info.ip);
-                            self.location_country_code = info.country_code.to_ascii_lowercase(); self.location_detail = info.country;
+                            self.location_country_code = info.country_code.to_ascii_lowercase();
+                            let mut detail = if info.city.is_empty() {
+                                info.country.clone()
+                            } else {
+                                format!("{}, {}", info.city, info.country)
+                            };
+                            if self.store.settings.privacy.spoof_timezone && !info.timezone.is_empty() {
+                                detail.push_str(&format!(" · TZ {}", info.timezone));
+                            }
+                            if self.store.settings.privacy.spoof_gps {
+                                if let (Some(lat), Some(lon)) = (info.latitude, info.longitude) {
+                                    detail.push_str(&format!(" · GPS {lat:.4}, {lon:.4}"));
+                                }
+                            }
+                            self.location_detail = detail;
+                            self.location_info = Some(info);
+                            self.sync_privacy_bridge();
                         }
-                        Err(e) => { self.location = "Unavailable".into(); self.location_detail = e; self.location_country_code.clear(); }
+                        Err(e) => {
+                            self.location = "Unavailable".into();
+                            self.location_detail = e;
+                            self.location_country_code.clear();
+                            self.location_info = None;
+                            self.sync_privacy_bridge();
+                        }
                     }
                 }
                 Event::CleanupError(error) => self.status = error,
@@ -1451,7 +1641,9 @@ impl eframe::App for App {
         let mobile = self.platform.is_mobile();
         platform::install_clipboard(ctx, self.platform.clone());
         if !mobile { self.window.begin_frame(ctx); }
-        self.receive_events(ctx); self.poll_connection_lifecycle(ctx); self.handle_back(); self.poll_qr_scan(ctx); self.poll_platform_vpn(ctx); self.ensure_bypass_country(ctx);
+        self.receive_events(ctx);
+        if self.platform.take_quick_connect() { self.quick_connect(ctx); }
+        self.poll_connection_lifecycle(ctx); self.handle_back(); self.poll_qr_scan(ctx); self.poll_platform_vpn(ctx); self.ensure_bypass_country(ctx);
         let paths: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
         if !paths.is_empty() { self.import_files(Some(paths), ctx); }
         let mut exited = false;
@@ -1631,7 +1823,7 @@ pub fn address(profile: &Profile) -> String {
 mod tests {
     use super::*;
     #[test]
-    fn health_requires_two_consecutive_failures_and_recovers() {
+    fn health_requires_three_consecutive_failures_and_recovers() {
         let now = Instant::now();
         let mut failures = 0;
         let connected = ConnState::Connected { rtt_ms: 42 };
@@ -1640,7 +1832,10 @@ mod tests {
         let recovered = health_transition(&first, &mut failures, &Ok(25), now);
         assert!(matches!(recovered, ConnState::Connected { rtt_ms: 25 })); assert_eq!(failures, 0);
         let first = health_transition(&recovered, &mut failures, &Err("timeout".into()), now);
-        let lost = health_transition(&first, &mut failures, &Err("timeout".into()), now);
+        let second = health_transition(&first, &mut failures, &Err("timeout".into()), now);
+        assert!(second.verified(), "one dropped probe must not show the app as lost");
+        assert_eq!(failures, 2);
+        let lost = health_transition(&second, &mut failures, &Err("timeout".into()), now);
         assert!(matches!(lost, ConnState::Lost { since } if since == now));
         let later = now + Duration::from_secs(5);
         let still = health_transition(&lost, &mut failures, &Err("timeout".into()), later);
@@ -1752,6 +1947,26 @@ mod tests {
         assert_eq!(reconnect_delay(4), Duration::from_secs(8));
         assert_eq!(reconnect_delay(5), Duration::from_secs(15));
         assert_eq!(reconnect_delay(u32::MAX), Duration::from_secs(15));
+    }
+    #[test]
+    fn automatic_reconnects_stop_after_the_cap() {
+        assert!(!reconnect_attempt_exhausted(0));
+        assert!(!reconnect_attempt_exhausted(MAX_RECONNECT_ATTEMPTS));
+        assert!(reconnect_attempt_exhausted(MAX_RECONNECT_ATTEMPTS + 1));
+        assert!(reconnect_attempt_exhausted(u32::MAX));
+    }
+    #[test]
+    fn failure_hints_name_the_actual_cause() {
+        let reality = vec![
+            "[info] core started".into(),
+            "[Warning] proxy/vless/outbound: x509: certificate is valid for *.google.com, not amp-api-edge.apps.apple.com".into(),
+        ];
+        assert!(connection_hint(&reality).is_some_and(|hint| hint.contains("REALITY")));
+        assert!(connection_hint(&["dial tcp: connection refused".into()])
+            .is_some_and(|hint| hint.contains("unreachable")));
+        assert!(connection_hint(&["[warn] health check failed: timeout".into(), "authentication failed".into()])
+            .is_some_and(|hint| hint.contains("account")));
+        assert!(connection_hint(&["[info] Connection verified: 40 ms".into()]).is_none());
     }
     #[test]
     fn cancellation_interrupts_health_wait() { assert!(wait_cancelled(&AtomicBool::new(true), Duration::from_secs(5))); }

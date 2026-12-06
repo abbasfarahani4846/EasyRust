@@ -68,6 +68,7 @@ pub struct Tls {
     pub reality_public_key: String,
     pub reality_short_id: String,
     pub reality_spider_x: String,
+    pub reality_mldsa65_verify: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -243,6 +244,27 @@ pub enum DefaultRoute {
     Direct,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PrivacySettings {
+    /// Simulate browser/tool timezone to match the connected VPN location (never modifies OS clock).
+    pub spoof_timezone: bool,
+    /// Simulate browser/tool GPS geolocation to match the connected VPN location (never modifies OS GPS).
+    pub spoof_gps: bool,
+    /// Block WebRTC STUN/TURN & non-proxied UDP IP leaks.
+    pub block_webrtc: bool,
+}
+
+impl Default for PrivacySettings {
+    fn default() -> Self {
+        Self {
+            spoof_timezone: true,
+            spoof_gps: true,
+            block_webrtc: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -263,6 +285,7 @@ pub struct Settings {
     pub default_route: DefaultRoute,
     pub bypass: crate::rules::BypassSettings,
     pub default_interface: Option<String>,
+    pub privacy: PrivacySettings,
 }
 
 impl Default for Settings {
@@ -283,6 +306,7 @@ impl Default for Settings {
             default_route: DefaultRoute::Proxy,
             bypass: crate::rules::BypassSettings::default(),
             default_interface: None,
+            privacy: PrivacySettings::default(),
         }
     }
 }
@@ -305,6 +329,10 @@ mod tests {
         let settings: Settings = serde_json::from_str("{}").expect("settings");
         assert!(settings.rules.is_empty());
         assert_eq!(settings.default_route, DefaultRoute::Proxy);
+        assert_eq!(settings.core, CoreKind::Xray);
+        assert!(settings.privacy.spoof_timezone);
+        assert!(settings.privacy.spoof_gps);
+        assert!(settings.privacy.block_webrtc);
         let rule: Rule = serde_json::from_str(r#"{"kind":"domain-suffix","value":"example.org"}"#)
             .expect("rule");
         assert!(rule.enabled);

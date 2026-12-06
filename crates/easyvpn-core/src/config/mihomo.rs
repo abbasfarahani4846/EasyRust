@@ -1,6 +1,8 @@
 //! Clash.Meta / Mihomo JSON configuration.
 
-use super::{cipher, comma_list, listen, put_nonempty, validate};
+use super::{
+    cipher, comma_list, listen, put_nonempty, validate, GEO_ASSIST_DOMAINS, WEBRTC_STUN_DOMAINS,
+};
 use crate::profile::{
     CoreKind, Network, Profile, Protocol, ProxyMode, RoutingMode, RuleAction, RuleKind,
     Security, Settings,
@@ -46,6 +48,19 @@ pub fn build_with(p: &Profile, s: &Settings, entries: &RuleEntries) -> Result<Va
     }
     if s.routing != RoutingMode::Global {
         rules.push("GEOIP,LAN,DIRECT,no-resolve".into());
+    }
+    if s.privacy.block_webrtc {
+        rules.push("AND,((NETWORK,UDP),(DST-PORT,3478)),REJECT".into());
+        rules.push("AND,((NETWORK,UDP),(DST-PORT,5349)),REJECT".into());
+        rules.push("AND,((NETWORK,UDP),(DST-PORT,19302-19309)),REJECT".into());
+        for domain in WEBRTC_STUN_DOMAINS {
+            rules.push(format!("DOMAIN,{domain},REJECT"));
+        }
+    }
+    if s.privacy.spoof_gps {
+        for domain in GEO_ASSIST_DOMAINS {
+            rules.push(format!("DOMAIN,{domain},REJECT"));
+        }
     }
     if tun { rules.push("AND,((NETWORK,UDP),(DST-PORT,443)),REJECT".into()); }
     rules.push(if super::final_tag(s) == "direct" { "MATCH,DIRECT" } else { "MATCH,proxy" }.into());
@@ -456,9 +471,11 @@ mod tests {
 
     #[test]
     fn routing_dns_tun_and_lan() {
-        let s = Settings {
+        let mut s = Settings {
             mode: ProxyMode::Tun, allow_lan: true, ..iran_settings()
         };
+        s.privacy.block_webrtc = false;
+        s.privacy.spoof_gps = false;
         let v = config(&samples()[0], &s).expect("configuration");
         // v8 places country bypasses before private/LAN; retain the exact
         // rule assertion, including the TUN-only QUIC rejection before MATCH.
@@ -475,13 +492,22 @@ mod tests {
         assert_eq!(v["dns"]["nameserver-policy"]["+.ir"][0], format!("{}#DIRECT", s.direct_dns));
         assert_eq!(v["tun"]["dns-hijack"][0], "any:53");
 
-        let s = Settings { routing: RoutingMode::Global, ..Settings::default() };
+        let mut s = Settings { routing: RoutingMode::Global, ..Settings::default() };
+        s.privacy.block_webrtc = false;
+        s.privacy.spoof_gps = false;
         let v = config(&samples()[0], &s).expect("global configuration");
         assert_eq!(v["rules"], json!(["MATCH,proxy"]));
         assert!(v.get("tun").is_none());
         assert_eq!(v["ipv6"], true);
         assert_eq!(v["dns"]["ipv6"], true);
         assert_eq!(v["dns"]["enhanced-mode"], "redir-host");
+
+        // Privacy enabled by default blocks WebRTC STUN and geo-assist domains.
+        let v_privacy = config(&samples()[0], &Settings::default()).expect("privacy config");
+        let text = v_privacy["rules"].to_string();
+        assert!(text.contains("DST-PORT,3478"));
+        assert!(text.contains("stun.l.google.com"));
+        assert!(text.contains("location.services.mozilla.com"));
     }
 
     #[test]

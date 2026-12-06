@@ -134,13 +134,58 @@ fn cipher(p: &Profile) -> &str {
     if p.method.is_empty() { "auto" } else { &p.method }
 }
 
-fn dns_ip(address: &str) -> Option<String> {
+pub(crate) const WEBRTC_STUN_DOMAINS: &[&str] = &[
+    "stun.l.google.com",
+    "stun1.l.google.com",
+    "stun2.l.google.com",
+    "stun3.l.google.com",
+    "stun4.l.google.com",
+    "stun.services.mozilla.com",
+    "stun.cloudflare.com",
+    "global.stun.twilio.com",
+    "stun.stunprotocol.org",
+    "stun.sipgate.net",
+    "stun.voip.blackberry.com",
+    "stun.ekiga.net",
+    "stun.ideasip.com",
+    "stun.schlund.de",
+];
+
+pub(crate) const WEBRTC_STUN_PORTS_XRAY: &str = "3478,5349,19302-19309";
+pub(crate) const WEBRTC_STUN_PORTS_LIST: &[u16] = &[3478, 5349];
+pub(crate) const WEBRTC_STUN_PORT_RANGE: &str = "19302:19309";
+
+pub(crate) const GEO_ASSIST_DOMAINS: &[&str] = &[
+    "location.services.mozilla.com",
+    "inference.location.live.net",
+    "gs-loc.apple.com",
+    "ls.apple.com",
+];
+
+pub(crate) fn dns_ip(address: &str) -> Option<String> {
     if let Ok(ip) = address.parse::<std::net::IpAddr>() {
         return Some(ip.to_string());
     }
     let url = url::Url::parse(address).ok()?;
     url.host_str()?.trim_matches(['[', ']']).parse::<std::net::IpAddr>()
         .ok().map(|ip| ip.to_string())
+}
+
+pub(crate) fn dns_port(address: &str) -> u16 {
+    if address.parse::<std::net::IpAddr>().is_ok() {
+        return 53;
+    }
+    if let Ok(url) = url::Url::parse(address) {
+        if let Some(port) = url.port() {
+            return port;
+        }
+        return match url.scheme() {
+            "https" => 443,
+            "tls" | "quic" => 853,
+            _ => 53,
+        };
+    }
+    53
 }
 
 pub(crate) fn final_tag(s: &Settings) -> &'static str {

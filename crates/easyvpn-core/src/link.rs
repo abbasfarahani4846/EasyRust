@@ -53,7 +53,7 @@ fn csv(s: &str) -> Vec<String> {
 
 fn network(s: &str) -> Result<Network> {
     Ok(match s.to_ascii_lowercase().as_str() {
-        "" | "tcp" => Network::Tcp,
+        "" | "tcp" | "raw" => Network::Tcp,
         "ws" => Network::Ws,
         "grpc" => Network::Grpc,
         "h2" | "http" => Network::H2,
@@ -229,6 +229,10 @@ pub fn parse_link(s: &str) -> Result<Profile> {
         Protocol::Vless => {
             p.uuid = user;
             p.flow = get("flow").into();
+            let enc = get("encryption");
+            if !enc.is_empty() && enc != "none" {
+                p.method = enc.into();
+            }
         }
         Protocol::Trojan | Protocol::Hysteria2 | Protocol::AnyTls => {
             // A colon in a password should normally be percent encoded, but
@@ -362,6 +366,7 @@ pub fn parse_link(s: &str) -> Result<Profile> {
     p.tls.reality_public_key = get("pbk").into();
     p.tls.reality_short_id = get("sid").into();
     p.tls.reality_spider_x = get("spx").into();
+    p.tls.reality_mldsa65_verify = get("pqv").into();
     p.obfs = if protocol == Protocol::Hysteria {
         get("obfsParam").into()
     } else {
@@ -464,7 +469,11 @@ pub fn to_link(p: &Profile) -> Result<String> {
     add("pbk", &p.tls.reality_public_key);
     add("sid", &p.tls.reality_short_id);
     add("spx", &p.tls.reality_spider_x);
+    add("pqv", &p.tls.reality_mldsa65_verify);
     add("flow", &p.flow);
+    if protocol == Protocol::Vless && !p.method.is_empty() && p.method != "none" {
+        add("encryption", &p.method);
+    }
     add("path", &p.transport.path);
     add("host", &p.transport.host);
     add("serviceName", &p.transport.service_name);

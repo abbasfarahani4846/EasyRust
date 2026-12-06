@@ -5,6 +5,7 @@ pub mod import;
 pub mod link;
 pub mod netif;
 pub mod ping;
+pub mod privacy;
 pub mod profile;
 pub mod rules;
 pub mod store;

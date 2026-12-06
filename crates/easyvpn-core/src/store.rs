@@ -29,6 +29,8 @@ pub struct Store {
     pub subscriptions: Vec<Subscription>,
     pub settings: Settings,
     pub selected: Option<String>,
+    /// Last profile that completed a real connection.
+    pub last_connected: Option<String>,
 }
 
 /// Inspect presence, not the deserialized default: an explicit `mode` always
@@ -111,6 +113,9 @@ impl Store {
         if removed && self.selected.as_deref() == Some(id) {
             self.selected = None;
         }
+        if removed && self.last_connected.as_deref() == Some(id) {
+            self.last_connected = None;
+        }
         removed
     }
 
@@ -125,6 +130,11 @@ impl Store {
 
     pub fn selected_profile(&self) -> Option<&Profile> {
         let id = self.selected.as_deref()?;
+        self.profiles.iter().find(|p| p.id == id)
+    }
+
+    pub fn last_connected_profile(&self) -> Option<&Profile> {
+        let id = self.last_connected.as_deref()?;
         self.profiles.iter().find(|p| p.id == id)
     }
 
@@ -147,6 +157,11 @@ impl Store {
             .retain(|p| p.subscription_id.as_deref() != Some(id));
         if self.selected.is_some() && self.selected_profile().is_none() {
             self.selected = None;
+        }
+        if self.last_connected.is_some()
+            && !self.profiles.iter().any(|p| self.last_connected.as_deref() == Some(&p.id))
+        {
+            self.last_connected = None;
         }
         removed
     }
@@ -295,7 +310,9 @@ mod tests {
         assert!(store.find("0").is_none());
         assert!(store.find("999").is_none());
         store.selected = Some(id.clone());
+        store.last_connected = Some(id.clone());
         assert_eq!(store.selected_profile().map(|p| &p.id), Some(&id));
+        assert_eq!(store.last_connected_profile().map(|p| &p.id), Some(&id));
         store.save()?;
         store.settings.mixed_port = 23456;
         store.save()?;
@@ -304,21 +321,25 @@ mod tests {
         assert_eq!(loaded.profiles, store.profiles);
         assert_eq!(loaded.settings, store.settings);
         assert_eq!(loaded.selected, store.selected);
+        assert_eq!(loaded.last_connected, store.last_connected);
         assert!(loaded.remove_profile(&id));
         assert!(!loaded.remove_profile(&id));
         assert!(loaded.selected.is_none());
+        assert!(loaded.last_connected.is_none());
 
         let sub = loaded.add_subscription("Test", "https://example.com/sub");
         let imported = loaded.add_profile(Profile {
             subscription_id: Some(sub.clone()),
             ..Profile::default()
         });
-        loaded.selected = Some(imported);
+        loaded.selected = Some(imported.clone());
+        loaded.last_connected = Some(imported);
         loaded.add_profile(Profile::default());
         assert!(loaded.remove_subscription(&sub));
         assert!(!loaded.remove_subscription(&sub));
         assert_eq!(loaded.profiles.len(), 1);
         assert!(loaded.selected.is_none());
+        assert!(loaded.last_connected.is_none());
 
         fs::write(home.path.join("store.json"), b"not json")?;
         assert!(Store::load().is_err());

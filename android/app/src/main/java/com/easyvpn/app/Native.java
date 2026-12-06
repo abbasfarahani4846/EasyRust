@@ -26,6 +26,9 @@ public final class Native {
 
     public static native void onAppForeground(boolean foreground);
 
+    /** Quick Settings tile asked to reconnect the last working server. */
+    public static native void onQuickConnect();
+
     /** status: 0 = success, 1 = cancelled, 2 = failure. */
     public static native void onQrResult(int status, String text);
 }

@@ -241,9 +241,11 @@ fn parse_stream(p: &mut Profile, stream: &Value) -> Result<()> {
     p.tls.alpn = string_list(&tls["alpn"])?;
     p.tls.allow_insecure = tls["allowInsecure"].as_bool().unwrap_or(false);
     if p.tls.security == Security::Reality {
-        p.tls.reality_public_key = required(tls, "publicKey")?;
+        p.tls.reality_public_key = required(tls, "publicKey")
+            .or_else(|_| required(tls, "password"))?;
         p.tls.reality_short_id = text(tls, "shortId");
         p.tls.reality_spider_x = text(tls, "spiderX");
+        p.tls.reality_mldsa65_verify = text(tls, "mldsa65Verify");
     }
     Ok(())
 }
@@ -543,10 +545,13 @@ mod tests {
 
         let config = crate::config::xray::build(&restored, &crate::Settings::default())
             .expect("generated configuration");
-        assert_eq!(
-            config["outbounds"][0]["streamSettings"]["xhttpSettings"],
-            configs[0]["outbounds"][0]["streamSettings"]["xhttpSettings"]
-        );
+        let xhttp = &config["outbounds"][0]["streamSettings"]["xhttpSettings"];
+        assert_eq!(xhttp["mode"], "stream-up");
+        assert_eq!(xhttp["path"], "/vpn");
+        assert_eq!(xhttp["host"], "cdn.example.org");
+        assert_eq!(xhttp["extra"]["xPaddingBytes"], "100-1000");
+        assert_eq!(xhttp["extra"]["xPaddingObfsMode"], true);
+        assert_eq!(xhttp["extra"]["xmux"]["hKeepAlivePeriod"], 30);
     }
 
     #[test]

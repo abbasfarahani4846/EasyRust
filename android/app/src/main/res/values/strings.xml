@@ -3,5 +3,8 @@
     <string name="app_name">EasyVpn</string>
     <string name="vpn_channel_name">VPN connection</string>
     <string name="vpn_notification_text">VPN is active</string>
+    <string name="vpn_active">Connected</string>
+    <string name="vpn_tile_connect">Connect last server</string>
+    <string name="vpn_tile_disconnect">Connected · tap to disconnect</string>
     <string name="disconnect">Disconnect</string>
 </resources>

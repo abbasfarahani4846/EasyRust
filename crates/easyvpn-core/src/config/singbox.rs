@@ -1,6 +1,9 @@
 //! sing-box 1.12+ configuration.
 
-use super::{cipher, comma_list, listen, put_nonempty, validate};
+use super::{
+    cipher, comma_list, dns_ip, listen, put_nonempty, validate, GEO_ASSIST_DOMAINS,
+    WEBRTC_STUN_DOMAINS, WEBRTC_STUN_PORTS_LIST, WEBRTC_STUN_PORT_RANGE,
+};
 use crate::profile::{
     CoreKind, Network, Profile, Protocol, ProxyMode, RoutingMode, RuleAction, RuleKind,
     Security, Settings,
@@ -47,6 +50,7 @@ pub fn build_with(p: &Profile, s: &Settings, entries: &RuleEntries) -> Result<Va
     if s.routing != RoutingMode::Global {
         rules.push(json!({"ip_is_private":true,"action":"route","outbound":"direct"}));
     }
+    append_privacy_rules(&mut rules, s);
     route["rules"] = json!(rules);
     if tun { route["find_process"] = json!(true); }
 
@@ -67,7 +71,7 @@ pub fn build_with(p: &Profile, s: &Settings, entries: &RuleEntries) -> Result<Va
     if crate::rules::legacy_iran(s, entries) {
         dns_rules.push(json!({"domain_suffix":["ir"],"action":"route","server":"direct"}));
     }
-    let backup_remote = backup_remote_dns(&s.remote_dns);
+    let backup_remote = backup_remote_dns(&s.remote_dns, &s.direct_dns);
     let tcp_remote = tcp_remote_dns(&s.remote_dns);
     let dns_servers = vec![
         dns_server(&s.remote_dns,"remote","proxy")?,
@@ -117,9 +121,39 @@ fn append_user_rules(rules: &mut Vec<Value>, s: &Settings, processes: bool) {
     }
 }
 
-fn backup_remote_dns(primary: &str) -> String {
+fn append_privacy_rules(rules: &mut Vec<Value>, s: &Settings) {
+    if s.privacy.block_webrtc {
+        rules.push(json!({
+            "network": "udp",
+            "port": WEBRTC_STUN_PORTS_LIST,
+            "action": "reject"
+        }));
+        rules.push(json!({
+            "network": "udp",
+            "port_range": [WEBRTC_STUN_PORT_RANGE],
+            "action": "reject"
+        }));
+        rules.push(json!({
+            "domain": WEBRTC_STUN_DOMAINS,
+            "action": "reject"
+        }));
+    }
+    if s.privacy.spoof_gps {
+        rules.push(json!({
+            "domain": GEO_ASSIST_DOMAINS,
+            "action": "reject"
+        }));
+    }
+}
+
+fn backup_remote_dns(primary: &str, direct_dns: &str) -> String {
+    let direct_ip = dns_ip(direct_dns);
     if primary.contains("1.1.1.1") || primary.contains("cloudflare") {
-        "https://8.8.8.8/dns-query".into()
+        if direct_ip.as_deref() == Some("8.8.8.8") {
+            "https://1.0.0.1/dns-query".into()
+        } else {
+            "https://8.8.8.8/dns-query".into()
+        }
     } else {
         "https://1.1.1.1/dns-query".into()
     }
@@ -236,6 +270,15 @@ pub fn tun_helper_with(
     dns_rules.push(json!({
         "domain_suffix":["local","localhost"],"action":"route","server":"direct"
     }));
+    if !entries.suffixes.is_empty() {
+        dns_rules.push(json!({"domain_suffix":entries.suffixes,"action":"route","server":"direct"}));
+    }
+    if !entries.full.is_empty() {
+        dns_rules.push(json!({"domain":entries.full,"action":"route","server":"direct"}));
+    }
+    if crate::rules::legacy_iran(s, entries) {
+        dns_rules.push(json!({"domain_suffix":["ir"],"action":"route","server":"direct"}));
+    }
     let mut rules = vec![
         json!({"action":"sniff"}),
         json!({"protocol":"dns","action":"hijack-dns"}),
@@ -260,6 +303,7 @@ pub fn tun_helper_with(
     }
     append_bypass(&mut route, &mut rules, s, entries, "sing-box-tun");
     rules.push(json!({"ip_is_private":true,"action":"route","outbound":"direct"}));
+    append_privacy_rules(&mut rules, s);
     route["rules"] = json!(rules);
 
     let remote_dns = if s.remote_dns.trim().is_empty() {
@@ -267,7 +311,7 @@ pub fn tun_helper_with(
     } else {
         s.remote_dns.as_str()
     };
-    let remote_backup = backup_remote_dns(remote_dns);
+    let remote_backup = backup_remote_dns(remote_dns, &direct_dns);
     let remote_tcp = tcp_remote_dns(remote_dns);
     let servers = vec![
         dns_server(remote_dns, "remote", "proxy")
@@ -622,7 +666,9 @@ mod tests {
     fn tun_restrictions_apply_only_in_tun_and_precede_routing_bypasses() {
         for routing in [RoutingMode::Global, RoutingMode::BypassLan, RoutingMode::BypassIran] {
             for mode in [ProxyMode::Local, ProxyMode::System, ProxyMode::Tun] {
-                let s = Settings { mode, routing, ..iran_settings() };
+                let mut s = Settings { mode, routing, ..iran_settings() };
+                s.privacy.block_webrtc = false;
+                s.privacy.spoof_gps = false;
                 let v = config(&samples()[0], &s).expect("configuration");
                 let rules = v["route"]["rules"].as_array().expect("route rules");
                 assert_eq!(rules[0], json!({"action":"sniff"}));
@@ -702,7 +748,10 @@ mod tests {
 
     #[test]
     fn helper_without_server_ips_keeps_process_exclusion_before_rejections() {
-        let v = helper(&Settings::default(), 10808, "server.example", &[]);
+        let mut s = Settings::default();
+        s.privacy.block_webrtc = false;
+        s.privacy.spoof_gps = false;
+        let v = helper(&s, 10808, "server.example", &[]);
         assert_eq!(v["inbounds"][0]["route_exclude_address"], json!([]));
         assert_eq!(v["inbounds"][0]["address"], json!(["172.19.0.1/30"]));
         assert_eq!(v["dns"]["strategy"], "ipv4_only");
@@ -714,6 +763,13 @@ mod tests {
             {"network":"udp","port":443,"action":"reject"},
             {"ip_is_private":true,"action":"route","outbound":"direct"}
         ]));
+
+        let v_privacy = helper(&Settings::default(), 10808, "server.example", &[]);
+        let rules_text = v_privacy["route"]["rules"].to_string();
+        assert!(rules_text.contains("3478"));
+        assert!(rules_text.contains("19302:19309"));
+        assert!(rules_text.contains("stun.l.google.com"));
+        assert!(rules_text.contains("location.services.mozilla.com"));
     }
 
     #[test]

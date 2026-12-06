@@ -71,11 +71,17 @@ fn parse_connections_totals(body: &Value) -> Result<(u64, u64)> {
     ))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct IpInfo {
     pub ip: String,
     pub country: String,
     pub country_code: String,
+    pub city: String,
+    pub region: String,
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+    pub timezone: String,
+    pub utc_offset_seconds: Option<i32>,
 }
 
 /// Build a fresh agent with no implicit environment/system proxy.
@@ -202,15 +208,30 @@ fn validate_probe_status(status: u16, expected: u16) -> Result<()> {
     Ok(())
 }
 
-/// Discover the public IP through an HTTP proxy, or directly for a tunnel.
+/// Discover the public IP, geolocation, and timezone through an HTTP proxy, or directly for a tunnel.
 pub fn public_ip(proxy: Option<&str>) -> Result<IpInfo> {
-    let body: Value = request_agent(proxy, Duration::from_secs(8))?
+    let agent = request_agent(proxy, Duration::from_secs(8))?;
+    let primary = agent
         .get("https://ipwho.is/")
         .call()
-        .context("request public IP")?
-        .into_json()
-        .context("decode public IP response")?;
-    parse_ip_info(&body)
+        .context("request public IP")
+        .and_then(|resp| resp.into_json::<Value>().context("decode public IP response"))
+        .and_then(|body| parse_ip_info(&body));
+    if primary.is_ok() {
+        return primary;
+    }
+    if let Ok(resp) = agent
+        .get("https://ipapi.co/json/")
+        .set("User-Agent", "EasyVpn")
+        .call()
+    {
+        if let Ok(body) = resp.into_json::<Value>() {
+            if let Ok(info) = parse_ipapi_info(&body) {
+                return Ok(info);
+            }
+        }
+    }
+    primary
 }
 
 fn parse_ip_info(body: &Value) -> Result<IpInfo> {
@@ -229,13 +250,90 @@ fn parse_ip_info(body: &Value) -> Result<IpInfo> {
             .map(str::to_owned)
             .with_context(|| format!("missing or invalid public IP field {key}"))
     };
+    let opt_str = |key: &str| -> String {
+        body.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned()
+    };
+    let ip = field("ip")?;
+    ip.parse::<std::net::IpAddr>()
+        .context("invalid public IP address")?;
+    let latitude = body.get("latitude").and_then(Value::as_f64).filter(|v| v.is_finite());
+    let longitude = body.get("longitude").and_then(Value::as_f64).filter(|v| v.is_finite());
+    let timezone = body
+        .pointer("/timezone/id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    let utc_offset_seconds = body
+        .pointer("/timezone/offset")
+        .and_then(Value::as_i64)
+        .and_then(|v| i32::try_from(v).ok());
+    Ok(IpInfo {
+        ip,
+        country: field("country")?,
+        country_code: field("country_code")?,
+        city: opt_str("city"),
+        region: opt_str("region"),
+        latitude,
+        longitude,
+        timezone,
+        utc_offset_seconds,
+    })
+}
+
+fn parse_utc_offset_hhmm(raw: &str) -> Option<i32> {
+    let raw = raw.trim();
+    if raw.len() != 5 {
+        return None;
+    }
+    let sign = match raw.as_bytes()[0] {
+        b'+' => 1_i32,
+        b'-' => -1_i32,
+        _ => return None,
+    };
+    let hours: i32 = raw[1..3].parse().ok()?;
+    let mins: i32 = raw[3..5].parse().ok()?;
+    Some(sign * (hours * 3600 + mins * 60))
+}
+
+fn parse_ipapi_info(body: &Value) -> Result<IpInfo> {
+    if body.get("error").and_then(Value::as_bool) == Some(true) {
+        bail!("ipapi.co lookup failed");
+    }
+    let field = |key: &str| -> Result<String> {
+        body.get(key)
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_owned)
+            .with_context(|| format!("missing or invalid public IP field {key}"))
+    };
+    let opt_str = |key: &str| -> String {
+        body.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned()
+    };
     let ip = field("ip")?;
     ip.parse::<std::net::IpAddr>()
         .context("invalid public IP address")?;
     Ok(IpInfo {
         ip,
-        country: field("country")?,
+        country: field("country_name")?,
         country_code: field("country_code")?,
+        city: opt_str("city"),
+        region: opt_str("region"),
+        latitude: body.get("latitude").and_then(Value::as_f64).filter(|v| v.is_finite()),
+        longitude: body.get("longitude").and_then(Value::as_f64).filter(|v| v.is_finite()),
+        timezone: opt_str("timezone"),
+        utc_offset_seconds: body
+            .get("utc_offset")
+            .and_then(Value::as_str)
+            .and_then(parse_utc_offset_hhmm),
     })
 }
 
@@ -357,12 +455,41 @@ mod tests {
     #[test]
     fn public_ip_response() {
         let info = parse_ip_info(&json!({
-            "success":true,"ip":"203.0.113.10","country":"Example","country_code":"EX"
+            "success":true,
+            "ip":"203.0.113.10",
+            "country":"Germany",
+            "country_code":"DE",
+            "city":"Frankfurt",
+            "region":"Hesse",
+            "latitude":50.1109,
+            "longitude":8.6821,
+            "timezone":{"id":"Europe/Berlin","offset":3600}
         }))
         .expect("IP info");
         assert_eq!(info.ip, "203.0.113.10");
-        assert_eq!(info.country, "Example");
-        assert_eq!(info.country_code, "EX");
+        assert_eq!(info.country, "Germany");
+        assert_eq!(info.country_code, "DE");
+        assert_eq!(info.city, "Frankfurt");
+        assert_eq!(info.timezone, "Europe/Berlin");
+        assert_eq!(info.utc_offset_seconds, Some(3600));
+        assert_eq!(info.latitude, Some(50.1109));
+        assert_eq!(info.longitude, Some(8.6821));
+
+        let fallback = parse_ipapi_info(&json!({
+            "ip":"198.51.100.7",
+            "country_name":"United States",
+            "country_code":"US",
+            "city":"New York",
+            "latitude":40.7128,
+            "longitude":-74.0060,
+            "timezone":"America/New_York",
+            "utc_offset":"-0500"
+        }))
+        .expect("ipapi fallback");
+        assert_eq!(fallback.timezone, "America/New_York");
+        assert_eq!(fallback.utc_offset_seconds, Some(-18000));
+        assert_eq!(fallback.latitude, Some(40.7128));
+
         assert!(parse_ip_info(&json!({"success":false,"message":"rate limited"})).is_err());
         assert!(parse_ip_info(&json!({})).is_err());
         assert!(parse_ip_info(&json!({

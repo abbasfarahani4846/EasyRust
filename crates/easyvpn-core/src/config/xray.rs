@@ -1,6 +1,9 @@
 //! Xray JSON configuration.
 
-use super::{cipher, comma_list, dns_ip, listen, put_nonempty, validate};
+use super::{
+    cipher, comma_list, dns_ip, dns_port, listen, put_nonempty, validate, GEO_ASSIST_DOMAINS,
+    WEBRTC_STUN_DOMAINS, WEBRTC_STUN_PORTS_XRAY,
+};
 use crate::profile::{
     CoreKind, Network, Profile, Protocol, RoutingMode, RuleKind, Security, Settings,
 };
@@ -19,9 +22,31 @@ pub fn build_with(p: &Profile, s: &Settings, entries: &RuleEntries) -> Result<Va
     let proxy = outbound(p, protocol)?;
     let mut rules = Vec::new();
     // Bootstrap exceptions are infrastructure, not user traffic.
-    if let Some(ip) = dns_ip(&s.direct_dns) {
-        rules.push(json!({"type":"field","ip":[ip],"port":"53,443,853","outboundTag":"direct"}));
+    // Scope direct DNS strictly to Xray's own DNS inbound and the exact port of
+    // direct_dns so HTTPS/DoH traffic to the same IP (e.g. 8.8.8.8:443) still
+    // flows through the proxy instead of leaking or hitting a firewall.
+    let direct_ip = dns_ip(&s.direct_dns);
+    let backup_direct_ip = if direct_ip.as_deref() == Some("8.8.8.8") {
+        "1.1.1.1"
+    } else {
+        "8.8.8.8"
+    };
+    if let Some(ref ip) = direct_ip {
+        rules.push(json!({
+            "type": "field",
+            "inboundTag": ["dns-in"],
+            "ip": [ip],
+            "port": dns_port(&s.direct_dns).to_string(),
+            "outboundTag": "direct"
+        }));
     }
+    rules.push(json!({
+        "type": "field",
+        "inboundTag": ["dns-in"],
+        "ip": [backup_direct_ip],
+        "port": "53",
+        "outboundTag": "direct"
+    }));
     rules.push(json!({
         "type":"field","domain":[format!("full:{}", p.address)],"outboundTag":"direct"
     }));
@@ -55,6 +80,34 @@ pub fn build_with(p: &Profile, s: &Settings, entries: &RuleEntries) -> Result<Va
     if s.routing != RoutingMode::Global {
         rules.push(json!({"type":"field","ip":["geoip:private"],"outboundTag":"direct"}));
     }
+    if s.privacy.block_webrtc {
+        let stun_domains: Vec<String> = WEBRTC_STUN_DOMAINS
+            .iter()
+            .map(|d| format!("domain:{d}"))
+            .collect();
+        rules.push(json!({
+            "type": "field",
+            "network": "udp",
+            "port": WEBRTC_STUN_PORTS_XRAY,
+            "outboundTag": "block"
+        }));
+        rules.push(json!({
+            "type": "field",
+            "domain": stun_domains,
+            "outboundTag": "block"
+        }));
+    }
+    if s.privacy.spoof_gps {
+        let geo_domains: Vec<String> = GEO_ASSIST_DOMAINS
+            .iter()
+            .map(|d| format!("domain:{d}"))
+            .collect();
+        rules.push(json!({
+            "type": "field",
+            "domain": geo_domains,
+            "outboundTag": "block"
+        }));
+    }
     rules.push(json!({"type":"field","inboundTag":["dns-in"],"outboundTag":"proxy"}));
     rules.push(json!({"type":"field","network":"tcp,udp","outboundTag":super::final_tag(s)}));
 
@@ -67,33 +120,56 @@ pub fn build_with(p: &Profile, s: &Settings, entries: &RuleEntries) -> Result<Va
         direct_domains.push("domain:ir".into());
     }
     let backup_remote = if s.remote_dns.contains("1.1.1.1") || s.remote_dns.contains("cloudflare") {
-        "https://8.8.8.8/dns-query"
+        if direct_ip.as_deref() == Some("8.8.8.8") {
+            "https://1.0.0.1/dns-query"
+        } else {
+            "https://8.8.8.8/dns-query"
+        }
     } else {
         "https://1.1.1.1/dns-query"
     };
     let servers = json!([
         {"address":s.direct_dns,"domains":direct_domains,"skipFallback":true},
+        {"address":backup_direct_ip,"domains":direct_domains,"skipFallback":true},
         {"address":s.remote_dns},
         {"address":backup_remote}
     ]);
     let sniffing = json!({
         "enabled":true,"destOverride":["http","tls","quic"],"routeOnly":true
     });
+    let has_ip_rules = s.routing != RoutingMode::Global
+        || legacy
+        || !entries.cidrs.is_empty()
+        || s.rules.iter().any(|r| r.enabled && r.kind == RuleKind::IpCidr && !r.value.trim().is_empty());
+    let domain_strategy = if has_ip_rules { "IPIfNonMatch" } else { "AsIs" };
     Ok(json!({
         "log":{"loglevel":s.log_level},
         "stats":{},
-        "policy":{"system":{"statsOutboundUplink":true,"statsOutboundDownlink":true}},
+        "policy":{
+            "levels":{
+                "0":{
+                    "handshake":8,
+                    "connIdle":300,
+                    "uplinkOnly":2,
+                    "downlinkOnly":5
+                }
+            },
+            "system":{"statsOutboundUplink":true,"statsOutboundDownlink":true}
+        },
         "metrics":{"tag":"metrics","listen":format!("127.0.0.1:{stats_port}")},
-        "dns":{"tag":"dns-in","servers":servers,"queryStrategy":"UseIP"},
+        "dns":{"tag":"dns-in","servers":servers,"queryStrategy":"UseIPv4"},
         "inbounds":[
             {"tag":"socks-in","listen":listen(s),"port":s.mixed_port,
              "protocol":"socks","settings":{"auth":"noauth","udp":true},"sniffing":sniffing},
             {"tag":"http-in","listen":listen(s),"port":http_port,
              "protocol":"http","settings":{},"sniffing":sniffing}
         ],
-        "outbounds":[proxy,{"tag":"direct","protocol":"freedom","settings":{}},
-                     {"tag":"block","protocol":"blackhole","settings":{}}],
-        "routing":{"domainStrategy":"IPIfNonMatch","rules":rules}
+        "outbounds":[
+            proxy,
+            {"tag":"direct","protocol":"freedom","settings":{},"streamSettings":{"sockopt":{"domainStrategy":"UseIPv4"}}},
+            {"tag":"block","protocol":"blackhole","settings":{}}
+        ],
+        "routing":{"domainStrategy":domain_strategy,"rules":rules}
     }))
 }
 
@@ -103,10 +179,13 @@ fn outbound(p: &Profile, protocol: Protocol) -> Result<Value> {
             "address":p.address,"port":p.port,
             "users":[{"id":p.uuid,"alterId":p.alter_id,"security":cipher(p)}]
         }]})),
-        Protocol::Vless => ("vless", json!({"vnext":[{
-            "address":p.address,"port":p.port,
-            "users":[{"id":p.uuid,"encryption":"none","flow":p.flow}]
-        }]})),
+        Protocol::Vless => {
+            let encryption = if p.method.is_empty() { "none" } else { &p.method };
+            ("vless", json!({"vnext":[{
+                "address":p.address,"port":p.port,
+                "users":[{"id":p.uuid,"encryption":encryption,"flow":p.flow}]
+            }]}))
+        }
         Protocol::Trojan => ("trojan", json!({"servers":[{
             "address":p.address,"port":p.port,"password":p.password
         }]})),
@@ -180,12 +259,18 @@ fn stream(p: &Profile) -> Result<Value> {
             if !p.tls.alpn.is_empty() { tls["alpn"] = json!(p.tls.alpn); }
             stream["tlsSettings"] = tls;
         }
-        Security::Reality => stream["realitySettings"] = json!({
-            "serverName":p.tls.sni,
-            "fingerprint":if p.tls.fingerprint.is_empty() {"chrome"} else {&p.tls.fingerprint},
-            "publicKey":p.tls.reality_public_key,"shortId":p.tls.reality_short_id,
-            "spiderX":p.tls.reality_spider_x
-        }),
+        Security::Reality => {
+            let mut reality = json!({
+                "serverName":p.tls.sni,
+                "fingerprint":if p.tls.fingerprint.is_empty() {"chrome"} else {&p.tls.fingerprint},
+                "publicKey":p.tls.reality_public_key,"shortId":p.tls.reality_short_id,
+                "spiderX":p.tls.reality_spider_x
+            });
+            if !p.tls.reality_mldsa65_verify.is_empty() {
+                reality["mldsa65Verify"] = json!(p.tls.reality_mldsa65_verify);
+            }
+            stream["realitySettings"] = reality;
+        }
     }
     match t.network {
         Network::Tcp => {
@@ -213,12 +298,24 @@ fn stream(p: &Profile) -> Result<Value> {
         Network::HttpUpgrade => stream["httpupgradeSettings"] = json!({"host":t.host,"path":t.path}),
         Network::Xhttp => {
             let mut settings = json!({
-                "host":t.host,"path":t.path,
+                "host":t.host,
+                "path":if t.path.is_empty() {"/"} else {&t.path},
                 "mode":if t.header_type.is_empty() {"auto"} else {&t.header_type}
             });
-            if let Ok(extra @ Value::Object(_)) = serde_json::from_str::<Value>(&t.extra) {
-                settings["extra"] = extra;
+            let mut extra_map = match serde_json::from_str::<Value>(&t.extra) {
+                Ok(Value::Object(map)) => map,
+                _ => serde_json::Map::new(),
+            };
+            // Ensure HTTP/2 / XHTTP persistent streams send keep-alive pings so
+            // NAT routers, reverse proxies, and DPI middleboxes do not silently
+            // sever idle connections. Never overwrite an explicit server value.
+            let xmux = extra_map
+                .entry("xmux")
+                .or_insert_with(|| json!({}));
+            if let Some(xmux_obj) = xmux.as_object_mut() {
+                xmux_obj.entry("hKeepAlivePeriod").or_insert_with(|| json!(30));
             }
+            settings["extra"] = Value::Object(extra_map);
             stream["xhttpSettings"] = settings;
         }
         Network::Kcp => stream["kcpSettings"] = json!({
@@ -228,6 +325,14 @@ fn stream(p: &Profile) -> Result<Value> {
             "security":"none","key":t.path,
             "header":{"type":if t.header_type.is_empty() {"none"} else {&t.header_type}}
         }),
+    }
+    // Keep TCP connections alive through NAT/firewalls and disable Nagle buffering.
+    if !matches!(t.network, Network::Kcp | Network::Quic) {
+        stream["sockopt"] = json!({
+            "tcpKeepAliveIdle": 30,
+            "tcpKeepAliveInterval": 15,
+            "tcpNoDelay": true
+        });
     }
     Ok(stream)
 }
@@ -348,8 +453,16 @@ mod tests {
                 "mode": "stream-up",
                 "path": "/vpn",
                 "host": "cdn.example.org",
-                "extra": {"xPaddingBytes": "100-1000", "xPaddingObfsMode": true}
+                "extra": {
+                    "xPaddingBytes": "100-1000",
+                    "xPaddingObfsMode": true,
+                    "xmux": {"hKeepAlivePeriod": 30}
+                }
             })
+        );
+        assert_eq!(
+            v["outbounds"][0]["streamSettings"]["sockopt"]["tcpKeepAliveInterval"],
+            15
         );
     }
 
@@ -360,16 +473,53 @@ mod tests {
         for extra in ["", "{invalid", "null", "[]", "true", "42", "\"text\""] {
             p.transport.extra = extra.into();
             let v = config(&p, &Settings::default()).expect("configuration");
-            assert!(v["outbounds"][0]["streamSettings"]["xhttpSettings"]
-                .get("extra")
-                .is_none());
+            assert_eq!(
+                v["outbounds"][0]["streamSettings"]["xhttpSettings"]["extra"],
+                json!({"xmux": {"hKeepAlivePeriod": 30}})
+            );
         }
         p.transport.header_type.clear();
-        p.transport.extra = "{}".into();
+        p.transport.extra = r#"{"xmux":{"hKeepAlivePeriod":60,"maxConcurrency":8}}"#.into();
         let v = config(&p, &Settings::default()).expect("configuration");
         let settings = &v["outbounds"][0]["streamSettings"]["xhttpSettings"];
         assert_eq!(settings["mode"], "auto");
-        assert_eq!(settings["extra"], json!({}));
+        assert_eq!(
+            settings["extra"],
+            json!({"xmux": {"hKeepAlivePeriod": 60, "maxConcurrency": 8}})
+        );
+    }
+
+    #[test]
+    fn vless_encryption_and_reality_pqv_and_privacy_rules() {
+        let p = crate::link::parse_link(
+            "vless://uuid@example.org:443?type=tcp&security=reality&sni=www.example.com&pbk=pub&sid=abcd&pqv=ml-dsa-key&encryption=mlkem768x25519plus.native.0rtt.test",
+        )
+        .expect("share link");
+        let v = config(&p, &Settings::default()).expect("configuration");
+        assert_eq!(
+            v["outbounds"][0]["settings"]["vnext"][0]["users"][0]["encryption"],
+            "mlkem768x25519plus.native.0rtt.test"
+        );
+        assert_eq!(
+            v["outbounds"][0]["streamSettings"]["realitySettings"]["mldsa65Verify"],
+            "ml-dsa-key"
+        );
+        let rules = v["routing"]["rules"].to_string();
+        assert!(rules.contains("3478,5349,19302-19309"));
+        assert!(rules.contains("stun.l.google.com"));
+        assert!(rules.contains("location.services.mozilla.com"));
+        // Direct DNS rule must only match port 53 for plain IP 8.8.8.8, not 443.
+        let direct_dns_rule = &v["routing"]["rules"][0];
+        assert_eq!(direct_dns_rule["port"], "53");
+        assert_eq!(direct_dns_rule["inboundTag"], json!(["dns-in"]));
+
+        let mut no_privacy = Settings::default();
+        no_privacy.privacy.block_webrtc = false;
+        no_privacy.privacy.spoof_gps = false;
+        let v2 = config(&p, &no_privacy).expect("no privacy");
+        let rules2 = v2["routing"]["rules"].to_string();
+        assert!(!rules2.contains("3478,5349,19302-19309"));
+        assert!(!rules2.contains("location.services.mozilla.com"));
     }
 
     #[test]
@@ -403,5 +553,44 @@ mod tests {
             mixed_port: u16::MAX - 1, ..Settings::default()
         };
         assert!(config(&samples()[0], &s).is_err());
+    }
+
+    #[test]
+    fn xray_binary_test_if_installed() {
+        let appdata = std::env::var("APPDATA").unwrap_or_default();
+        let core_dir = std::path::Path::new(&appdata).join("EasyVpn/cores/xray");
+        let exe = core_dir.join("xray.exe");
+        if !exe.exists() {
+            return;
+        }
+        let xhttp_profile = crate::link::parse_link(
+            "vless://11111111-2222-4333-8444-555555555555@xhttp.example.org:2083?type=xhttp&security=tls&sni=tls.example.org&fp=firefox&mode=stream-up&path=%2F&host=cdn.example.org&extra=%7B%22xPaddingBytes%22%3A%22100-1000%22%2C%22xPaddingObfsMode%22%3Atrue%7D",
+        )
+        .expect("xhttp link");
+        let mut reality_profile = samples()[0].clone();
+        // Valid 32-byte base64url key so Xray validates the full REALITY config.
+        reality_profile.tls.reality_public_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into();
+        let settings = Settings {
+            routing: RoutingMode::BypassIran,
+            ..Settings::default()
+        };
+        for (name, profile) in [("xhttp", &xhttp_profile), ("reality", &reality_profile)] {
+            let cfg = config(profile, &settings).expect("generate xray config");
+            let cfg_path = std::env::temp_dir().join(format!("easyvpn_test_xray_{name}.json"));
+            std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+            let output = std::process::Command::new(&exe)
+                .args(["run", "-test", "-c"])
+                .arg(&cfg_path)
+                .env("XRAY_LOCATION_ASSET", &core_dir)
+                .output()
+                .expect("run xray -test");
+            let _ = std::fs::remove_file(&cfg_path);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success(),
+                "xray -test failed for {name}: stdout={stdout}, stderr={stderr}"
+            );
+        }
     }
 }

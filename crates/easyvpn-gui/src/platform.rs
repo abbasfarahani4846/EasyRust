@@ -22,11 +22,16 @@ pub trait Platform: Send + Sync {
     fn clipboard_set(&self, text: &str);
     fn pick_import_file(&self) -> Option<PathBuf>;
     fn open_folder(&self, path: &Path);
+    #[allow(clippy::too_many_arguments)]
     fn start_vpn(
         &self,
         socks_port: u16,
         allowed: &[String],
         disallowed: &[String],
+        server: &str,
+        detail: &str,
+        core: &str,
+        stats_port: u16,
     ) -> anyhow::Result<()>;
     fn stop_vpn(&self);
     fn vpn_status(&self) -> VpnStatus;
@@ -36,6 +41,10 @@ pub trait Platform: Send + Sync {
     /// Android may pause egui rendering while the VPN stays active.
     fn is_foreground(&self) -> bool {
         true
+    }
+    /// True once after the Android Quick Settings tile asks for a reconnect.
+    fn take_quick_connect(&self) -> bool {
+        false
     }
     fn can_scan_qr(&self) -> bool {
         false
@@ -136,6 +145,10 @@ impl Platform for DesktopPlatform {
         _socks_port: u16,
         _allowed: &[String],
         _disallowed: &[String],
+        _server: &str,
+        _detail: &str,
+        _core: &str,
+        _stats_port: u16,
     ) -> anyhow::Result<()> {
         anyhow::bail!("Desktop uses its own connection modes")
     }

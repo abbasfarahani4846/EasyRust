@@ -1,4 +1,4 @@
-use easyvpn_core::{core, CoreKind, DefaultRoute, Profile, Protocol, ProxyMode, RoutingMode};
+use easyvpn_core::{core, privacy, CoreKind, DefaultRoute, Profile, Protocol, ProxyMode, RoutingMode};
 use eframe::egui::*;
 
 use crate::{
@@ -13,6 +13,8 @@ pub fn show(app: &mut App, ui: &mut Ui, ctx: &Context) {
         .unwrap_or_else(|| CoreKind::ALL.to_vec());
     let custom = app.store.selected_profile().and_then(|p| p.protocol) == Some(Protocol::Custom);
     let mut install = None;
+    let mut launch_browser = false;
+    let mut open_ext_folder = false;
     ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         let tunnel = app.store.settings.core.is_tunnel();
         theme::section(ui, "CONNECTION MODE");
@@ -164,6 +166,83 @@ pub fn show(app: &mut App, ui: &mut Ui, ctx: &Context) {
         });
         ui.label(RichText::new("Applies on next connect").size(11.0_f32).color(theme::MUTED));
 
+        theme::section(ui, "PRIVACY & LOCATION");
+        theme::card_frame().show(ui, |ui| {
+            ui.set_min_width((ui.available_width() - 1.0_f32).max(0.0_f32));
+            theme::settings_row(
+                ui,
+                "Spoof Timezone",
+                Some("Match server timezone for browsers & tools (OS clock untouched)"),
+                |ui| {
+                    theme::toggle(ui, &mut app.store.settings.privacy.spoof_timezone);
+                },
+            );
+            theme::divider(ui);
+            theme::settings_row(
+                ui,
+                "Spoof GPS Location",
+                Some("Match server coordinates for browsers & tools (OS GPS untouched)"),
+                |ui| {
+                    theme::toggle(ui, &mut app.store.settings.privacy.spoof_gps);
+                },
+            );
+            theme::divider(ui);
+            theme::settings_row(
+                ui,
+                "WebRTC Leak Protection",
+                Some("Block STUN/TURN & non-proxied UDP so your real IP cannot leak"),
+                |ui| {
+                    theme::toggle(ui, &mut app.store.settings.privacy.block_webrtc);
+                },
+            );
+            theme::divider(ui);
+            let snap = app
+                .privacy_bridge
+                .as_ref()
+                .map(privacy::PrivacyBridge::snapshot)
+                .unwrap_or_else(|| {
+                    privacy::PrivacySnapshot::from_state(
+                        app.conn_state.verified(),
+                        &app.store.settings.privacy,
+                        app.location_info.as_ref(),
+                    )
+                });
+            let status_color = if snap.connected { theme::GREEN } else { theme::MUTED };
+            ui.add(Label::new(RichText::new(snap.summary()).size(11.0_f32).color(status_color)).wrap());
+            if let Some(bridge) = &app.privacy_bridge {
+                ui.add(
+                    Label::new(
+                        RichText::new(format!("Bridge: http://127.0.0.1:{}/privacy", bridge.port()))
+                            .monospace()
+                            .size(10.0_f32)
+                            .color(theme::MUTED),
+                    )
+                    .wrap(),
+                );
+            }
+            if !mobile {
+                ui.add_space(4.0_f32);
+                ui.horizontal_wrapped(|ui| {
+                    if theme::secondary(ui, "Open Protected Browser", false).clicked() {
+                        launch_browser = true;
+                    }
+                    if theme::secondary(ui, "Extension Folder", false).clicked() {
+                        open_ext_folder = true;
+                    }
+                });
+                ui.add(
+                    Label::new(
+                        RichText::new(
+                            "Use Open Protected Browser for automatic Timezone, GPS & WebRTC spoofing, or load the extension folder in chrome://extensions.",
+                        )
+                        .size(10.0_f32)
+                        .color(theme::MUTED),
+                    )
+                    .wrap(),
+                );
+            }
+        });
+
         theme::section(ui, "ROUTING");
         theme::card_frame().show(ui, |ui| {
             ui.set_min_width((ui.available_width() - 1.0_f32).max(0.0_f32));
@@ -288,7 +367,24 @@ pub fn show(app: &mut App, ui: &mut Ui, ctx: &Context) {
         let label = if mobile { "Disconnect" } else { "Disconnect & disable system proxy" };
         if theme::secondary(ui, label, true).clicked() { app.disconnect(); }
     });
-    if previous != app.store.settings { app.save(); }
+    if previous != app.store.settings {
+        app.save();
+        if previous.privacy != app.store.settings.privacy {
+            app.sync_privacy_bridge();
+        }
+    }
+    if launch_browser {
+        app.launch_protected_browser();
+    }
+    if open_ext_folder {
+        let port = app
+            .privacy_bridge
+            .as_ref()
+            .map(privacy::PrivacyBridge::port)
+            .unwrap_or(privacy::DEFAULT_BRIDGE_PORT);
+        let _ = privacy::install_extension(port);
+        app.platform.open_folder(&privacy::extension_dir());
+    }
     if let Some(kind) = install { app.install_core(kind, ctx); }
     app.ensure_bypass_country(ctx);
 }

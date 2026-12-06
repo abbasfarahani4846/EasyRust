@@ -25,6 +25,7 @@ import java.io.OutputStream;
 
 public final class MainActivity extends NativeActivity {
     private static final String TAG = "EasyVpn";
+    public static final String ACTION_QUICK_CONNECT = "com.easyvpn.app.QUICK_CONNECT";
     private static final int VPN_PERMISSION_REQUEST = 1;
     private static final int NOTIFICATION_PERMISSION_REQUEST = 2;
     private static volatile MainActivity instance;
@@ -52,9 +53,13 @@ public final class MainActivity extends NativeActivity {
 
     private boolean awaitingVpnPermission;
     private int pendingPort;
+    private int pendingStatsPort;
     private long pendingSession;
     private String pendingAllowed = "";
     private String pendingDisallowed = "";
+    private String pendingServer = "";
+    private String pendingDetail = "";
+    private String pendingCore = "";
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -69,6 +74,7 @@ public final class MainActivity extends NativeActivity {
         instance = this;
         applicationContext = getApplicationContext();
         super.onCreate(savedInstanceState);
+        handleLaunchIntent(getIntent());
 
         IntentFilter filter = new IntentFilter(ACTION_INSTALL_RESULT);
         if (Build.VERSION.SDK_INT >= 33) {
@@ -155,7 +161,9 @@ public final class MainActivity extends NativeActivity {
     }
 
     public static void startVpn(final int port, final String allowed,
-                                final String disallowed, final long session) {
+                                final String disallowed, final String server,
+                                final String detail, final String core,
+                                final int statsPort, final long session) {
         final MainActivity activity = instance;
         if (activity == null) {
             Native.onVpnState(session, 4, "Activity is not available");
@@ -168,20 +176,25 @@ public final class MainActivity extends NativeActivity {
                     Native.onVpnState(session, 4, "Activity is not available");
                     return;
                 }
-                activity.requestVpn(port, allowed, disallowed, session);
+                activity.requestVpn(port, allowed, disallowed, server, detail, core, statsPort, session);
             }
         });
     }
 
-    private void requestVpn(int port, String allowed, String disallowed, long session) {
-        if (port < 1 || port > 65535 || session <= 0) {
-            Native.onVpnState(session, 4, "Invalid SOCKS port or VPN session");
+    private void requestVpn(int port, String allowed, String disallowed, String server,
+                            String detail, String core, int statsPort, long session) {
+        if (port < 1 || port > 65535 || statsPort < 1 || statsPort > 65535 || session <= 0) {
+            Native.onVpnState(session, 4, "Invalid VPN ports or session");
             return;
         }
         pendingPort = port;
+        pendingStatsPort = statsPort;
         pendingSession = session;
         pendingAllowed = allowed == null ? "" : allowed;
         pendingDisallowed = disallowed == null ? "" : disallowed;
+        pendingServer = server == null ? "" : server;
+        pendingDetail = detail == null ? "" : detail;
+        pendingCore = core == null ? "" : core;
         try {
             Intent permission = VpnService.prepare(this);
             if (permission != null) {
@@ -211,9 +224,14 @@ public final class MainActivity extends NativeActivity {
         intent.putExtra(EasyVpnService.EXTRA_PORT, pendingPort);
         intent.putExtra(EasyVpnService.EXTRA_ALLOWED, pendingAllowed);
         intent.putExtra(EasyVpnService.EXTRA_DISALLOWED, pendingDisallowed);
+        intent.putExtra(EasyVpnService.EXTRA_SERVER, pendingServer);
+        intent.putExtra(EasyVpnService.EXTRA_DETAIL, pendingDetail);
+        intent.putExtra(EasyVpnService.EXTRA_CORE, pendingCore);
+        intent.putExtra(EasyVpnService.EXTRA_STATS_PORT, pendingStatsPort);
         intent.putExtra(EasyVpnService.EXTRA_SESSION, pendingSession);
         startForegroundService(intent);
         pendingPort = 0;
+        pendingStatsPort = 0;
         pendingSession = 0;
     }
 
@@ -330,6 +348,20 @@ public final class MainActivity extends NativeActivity {
     @Override
     public void onBackPressed() {
         Native.onBack();
+    }
+
+    private void handleLaunchIntent(Intent intent) {
+        if (intent != null && ACTION_QUICK_CONNECT.equals(intent.getAction())) {
+            intent.setAction(null);
+            Native.onQuickConnect();
+        }
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleLaunchIntent(intent);
     }
 
     @Override

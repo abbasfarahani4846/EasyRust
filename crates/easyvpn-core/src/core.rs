@@ -133,6 +133,39 @@ fn check_port(host: &str, port: u16) -> Result<()> {
     }
 }
 
+/// Default ports (10808–10810) are shared by many proxy clients, so a second
+/// VPN app can make every connection attempt fail. Pick the next free base port
+/// instead of hard-failing on a busy port; config, system proxy, TUN helper and
+/// the Android VpnService all use the returned port for this session.
+pub fn resolve_mixed_port(kind: CoreKind, p: &Profile, s: &Settings) -> Result<u16> {
+    if kind.is_tunnel() || p.protocol == Some(Protocol::Custom) {
+        return Ok(s.mixed_port);
+    }
+    let listen = if s.allow_lan { "0.0.0.0" } else { s.listen.trim_matches(['[', ']']) };
+    // A bounded scan keeps start-up fast even when every nearby port is taken.
+    for offset in 0..50_u16 {
+        let Some(candidate) = s.mixed_port.checked_add(offset) else { break };
+        let Some(stats) = candidate.checked_add(2) else { break };
+        if check_port(listen, candidate).is_err() {
+            continue;
+        }
+        if kind == CoreKind::Xray {
+            let Some(http) = candidate.checked_add(1) else { break };
+            if check_port(listen, http).is_err() {
+                continue;
+            }
+        }
+        if check_port("127.0.0.1", stats).is_err() {
+            continue;
+        }
+        return Ok(candidate);
+    }
+    bail!(
+        "No free local port near {} — close other proxy/VPN apps or change Local port in Settings",
+        s.mixed_port
+    )
+}
+
 fn check_ports(kind: CoreKind, p: &Profile, s: &Settings) -> Result<()> {
     // Raw configs own their ports. OpenVPN has no mixed/stats listener.
     if kind.is_tunnel() || p.protocol == Some(Protocol::Custom) {
@@ -880,6 +913,56 @@ mod tests {
             }
         }
         bail!("Free-port preflight did not succeed after 10 attempts")
+    }
+
+    #[test]
+    fn busy_mixed_port_falls_back_to_a_free_port() -> Result<()> {
+        let _guard = PORT_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let busy = listener.local_addr()?.port();
+        let p = Profile { protocol: Some(Protocol::Vless), ..Profile::default() };
+        let s = Settings { mixed_port: busy, ..Settings::default() };
+        let port = resolve_mixed_port(CoreKind::Xray, &p, &s)?;
+        assert!(port > busy, "expected a fallback port above {busy}, got {port}");
+        // The caller relies on all three ports being usable together.
+        let mut held = Vec::new();
+        for offset in 0..3_u16 {
+            let candidate = port.checked_add(offset).context("port overflow")?;
+            held.push(TcpListener::bind(("127.0.0.1", candidate))?);
+        }
+        drop(held);
+        drop(listener);
+        Ok(())
+    }
+
+    #[test]
+    fn free_mixed_port_is_kept() -> Result<()> {
+        let _guard = PORT_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let p = Profile { protocol: Some(Protocol::Vless), ..Profile::default() };
+        // Retry only the unavoidable race with another process grabbing the port.
+        for _ in 0..10 {
+            let listener = TcpListener::bind(("127.0.0.1", 0))?;
+            let port = listener.local_addr()?.port();
+            drop(listener);
+            let s = Settings { mixed_port: port, ..Settings::default() };
+            if resolve_mixed_port(CoreKind::Xray, &p, &s)? == port {
+                return Ok(());
+            }
+        }
+        bail!("free-port selection kept changing after 10 attempts")
+    }
+
+    #[test]
+    fn tunnel_and_custom_profiles_do_not_reserve_ports() -> Result<()> {
+        let _guard = PORT_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let busy = listener.local_addr()?.port();
+        let s = Settings { mixed_port: busy, ..Settings::default() };
+        let custom = Profile { protocol: Some(Protocol::Custom), ..Profile::default() };
+        let vless = Profile { protocol: Some(Protocol::Vless), ..Profile::default() };
+        assert_eq!(resolve_mixed_port(CoreKind::Xray, &custom, &s)?, busy);
+        assert_eq!(resolve_mixed_port(CoreKind::OpenVpn, &vless, &s)?, busy);
+        Ok(())
     }
 
     #[test]
