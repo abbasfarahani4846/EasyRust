@@ -11,6 +11,7 @@ pub mod rules;
 pub mod store;
 pub mod subscription;
 pub mod sysproxy;
+pub mod systz;
 pub mod traffic;
 pub mod update;
 

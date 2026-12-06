@@ -1,7 +1,8 @@
-//! Application-level Timezone, GPS, and WebRTC privacy simulation.
+//! Timezone, GPS, and WebRTC privacy protection.
 //!
-//! EasyVpn never mutates the operating system's clock, timezone, or GPS
-//! services. Instead, it exposes the connected VPN exit node's simulated
+//! When connected, EasyVpn synchronizes the host OS timezone via `crate::systz`
+//! (when `spoof_timezone` is enabled, automatically restored on disconnect/exit)
+//! while keeping the underlying UTC clock accurate, and exposes the exit node's
 //! location/timezone/WebRTC policy via:
 //! 1. A loopback-only HTTP bridge (`http://127.0.0.1:<port>/privacy` and `/env`)
 //!    and `data_dir()/privacy.json` for external tools and scripts.
@@ -1078,7 +1079,7 @@ const EXT_POPUP_HTML: &str = r#"<!doctype html>
   <div class="row"><span class="k">Timezone</span><span id="tz" class="v">—</span></div>
   <div class="row"><span class="k">GPS</span><span id="gps" class="v">—</span></div>
   <div class="row"><span class="k">WebRTC</span><span id="webrtc" class="v">—</span></div>
-  <div class="note">Simulated in browser only. OS clock and GPS are untouched.</div>
+  <div class="note">System timezone syncs with EasyVpn; GPS &amp; WebRTC are shielded in-browser.</div>
   <script src="popup.js"></script>
 </body>
 </html>

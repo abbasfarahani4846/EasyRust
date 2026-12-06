@@ -1,4 +1,4 @@
-use easyvpn_core::{core, privacy, CoreKind, DefaultRoute, Profile, Protocol, ProxyMode, RoutingMode};
+use easyvpn_core::{core, privacy, systz, CoreKind, DefaultRoute, Profile, Protocol, ProxyMode, RoutingMode};
 use eframe::egui::*;
 
 use crate::{
@@ -172,7 +172,11 @@ pub fn show(app: &mut App, ui: &mut Ui, ctx: &Context) {
             theme::settings_row(
                 ui,
                 "Spoof Timezone",
-                Some("Match server timezone for browsers & tools (OS clock untouched)"),
+                Some(if mobile {
+                    "Match server timezone for browsers & tools"
+                } else {
+                    "Sync system & browser timezone to match VPN server (restored on disconnect)"
+                }),
                 |ui| {
                     theme::toggle(ui, &mut app.store.settings.privacy.spoof_timezone);
                 },
@@ -209,6 +213,27 @@ pub fn show(app: &mut App, ui: &mut Ui, ctx: &Context) {
                 });
             let status_color = if snap.connected { theme::GREEN } else { theme::MUTED };
             ui.add(Label::new(RichText::new(snap.summary()).size(11.0_f32).color(status_color)).wrap());
+            if !mobile {
+                let tz_status = systz::status();
+                if let Some(applied) = tz_status.applied_os_tz {
+                    let text = match tz_status.applied_iana.as_deref().filter(|s| !s.is_empty()) {
+                        Some(iana) if !iana.eq_ignore_ascii_case(&applied) => {
+                            format!("System TZ active: {applied} ({iana})")
+                        }
+                        _ => format!("System TZ active: {applied}"),
+                    };
+                    ui.add(Label::new(RichText::new(text).size(11.0_f32).color(theme::GREEN)).wrap());
+                } else if let Some(err) = tz_status.last_error {
+                    ui.add(
+                        Label::new(
+                            RichText::new(format!("System TZ error: {err}"))
+                                .size(10.0_f32)
+                                .color(theme::RED),
+                        )
+                        .wrap(),
+                    );
+                }
+            }
             if let Some(bridge) = &app.privacy_bridge {
                 ui.add(
                     Label::new(

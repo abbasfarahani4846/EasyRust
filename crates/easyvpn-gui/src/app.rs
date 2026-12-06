@@ -15,7 +15,7 @@ use easyvpn_core::{
     download, import, link, ping, privacy,
     rules::{self, BypassSource},
     store::{self, Store},
-    subscription, sysproxy, traffic, update, CoreKind, DefaultRoute, Profile, Protocol, ProxyMode,
+    subscription, sysproxy, systz, traffic, update, CoreKind, DefaultRoute, Profile, Protocol, ProxyMode,
     RoutingMode, Rule, RuleAction, RuleKind, Settings,
 };
 use eframe::egui;
@@ -86,6 +86,7 @@ enum Event {
     SourceProgress(String),
     SourceUpdated(BypassSource, std::result::Result<BypassSource, String>),
     CleanupError(String),
+    SystemTimezoneLog(String),
     BackgroundRestarted(u64),
     BackgroundMessage(u64, String),
     Retired(u64),
@@ -571,6 +572,11 @@ impl App {
         let wake_ctx = cc.egui_ctx.clone();
         app.platform.set_wake(Arc::new(move || wake_ctx.request_repaint()));
         app.sync_core();
+        if !mobile {
+            if let Ok(Some(tz)) = systz::restore_if_stale() {
+                app.logs.push(format!("[info] Restored system timezone from previous session: {tz}"));
+            }
+        }
         app.sync_privacy_bridge();
         if mobile && first_run { app.save(); }
         app.ensure_bypass_country(&cc.egui_ctx);
@@ -580,6 +586,67 @@ impl App {
         if let Some(bridge) = &self.privacy_bridge {
             let connected = self.conn_state.verified();
             bridge.update(connected, &self.store.settings.privacy, self.location_info.as_ref());
+        }
+        self.sync_system_timezone();
+    }
+    pub fn sync_system_timezone(&self) {
+        if self.platform.is_mobile() {
+            return;
+        }
+        let sender = self.sender.clone();
+        let ctx = self.context.clone();
+        if self.conn_state.verified() && self.store.settings.privacy.spoof_timezone {
+            let Some(info) = self.location_info.as_ref() else { return; };
+            if info.timezone.is_empty() && info.utc_offset_seconds.is_none() {
+                return;
+            }
+            let tz = info.timezone.clone();
+            let offset = info.utc_offset_seconds;
+            let gen = systz::next_generation();
+            thread::spawn(move || {
+                match systz::apply_iana_for_generation(gen, &tz, offset) {
+                    Ok(systz::ApplyOutcome::Changed { from, to, iana }) => {
+                        let _ = sender.send(Event::SystemTimezoneLog(format!(
+                            "[info] System timezone changed: {from} -> {to} ({iana})"
+                        )));
+                        ctx.request_repaint();
+                    }
+                    Ok(_) => {
+                        ctx.request_repaint();
+                    }
+                    Err(error) => {
+                        let _ = sender.send(Event::SystemTimezoneLog(format!(
+                            "[warn] Could not change system timezone: {error:#}"
+                        )));
+                        ctx.request_repaint();
+                    }
+                }
+            });
+        } else if !self.store.settings.privacy.spoof_timezone
+            || matches!(self.conn_state, ConnState::Disconnected | ConnState::Failed)
+        {
+            systz::next_generation();
+            if systz::status().active || systz::backup_file_path().is_file() {
+                thread::spawn(move || {
+                    match systz::restore() {
+                        Ok(Some(tz)) => {
+                            let _ = sender.send(Event::SystemTimezoneLog(format!(
+                                "[info] System timezone restored: {tz}"
+                            )));
+                            ctx.request_repaint();
+                        }
+                        Ok(None) => {
+                            ctx.request_repaint();
+                        }
+                        Err(error) => {
+                            let _ = sender.send(Event::SystemTimezoneLog(format!(
+                                "[warn] Could not restore system timezone: {error:#}"
+                            )));
+                            ctx.request_repaint();
+                        }
+                    }
+                });
+            }
         }
     }
     pub fn launch_protected_browser(&mut self) {
@@ -1476,6 +1543,7 @@ impl App {
                     }
                 }
                 Event::CleanupError(error) => self.status = error,
+                Event::SystemTimezoneLog(message) => self.logs.push(message),
                 Event::BackgroundRestarted(generation) if generation == self.generation => {
                     let rtt_ms = match self.conn_state {
                         ConnState::Connected { rtt_ms } => rtt_ms,
@@ -1741,6 +1809,7 @@ impl Drop for App {
         let mut owner = self.proxy_owner.lock().unwrap_or_else(|e| e.into_inner());
         if owner.is_some() { let _ = sysproxy::disable(); *owner = None; }
         drop(owner);
+        if !self.platform.is_mobile() { let _ = systz::restore(); }
         if let Some(mut process) = self.take_process() { process.stop(); }
         while let Ok(event) = self.receiver.try_recv() {
             if let Event::Started(_, Ok((mut process, _, _))) = event { process.stop(); }

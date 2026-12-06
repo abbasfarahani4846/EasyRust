@@ -247,7 +247,7 @@ pub enum DefaultRoute {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PrivacySettings {
-    /// Simulate browser/tool timezone to match the connected VPN location (never modifies OS clock).
+    /// Synchronize system and browser timezone to match the connected VPN location (restored on disconnect).
     pub spoof_timezone: bool,
     /// Simulate browser/tool GPS geolocation to match the connected VPN location (never modifies OS GPS).
     pub spoof_gps: bool,

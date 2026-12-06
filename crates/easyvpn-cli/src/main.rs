@@ -16,7 +16,7 @@ use easyvpn_core::{
     download, import, link, ping, privacy,
     rules::{self, BypassSource, SourceFormat},
     store::{self, Store},
-    subscription, sysproxy, traffic, CoreKind, DefaultRoute, Profile, Protocol, ProxyMode,
+    subscription, sysproxy, systz, traffic, CoreKind, DefaultRoute, Profile, Protocol, ProxyMode,
     RoutingMode, Rule, RuleAction, RuleKind, Settings,
 };
 
@@ -855,26 +855,59 @@ fn connect(kind: CoreKind, profile: &Profile, settings: &Settings) -> Result<()>
         sysproxy::enable(host, port).context("enabling system proxy")?;
     }
 
+    let _ = systz::restore_if_stale();
+    struct TimezoneGuard;
+    impl Drop for TimezoneGuard {
+        fn drop(&mut self) {
+            if let Ok(Some(tz)) = systz::restore() {
+                eprintln!("System timezone restored to {tz}.");
+            }
+        }
+    }
+    let _tz_guard = TimezoneGuard;
+
     let privacy_bridge = privacy::PrivacyBridge::start(privacy::DEFAULT_BRIDGE_PORT)
         .ok()
         .map(Arc::new);
     if let Some(ref bridge) = privacy_bridge {
         bridge.update(true, &settings.privacy, None);
-        let bridge_port = bridge.port();
+        eprintln!(
+            "Privacy bridge active at http://127.0.0.1:{}/privacy.",
+            bridge.port()
+        );
+    }
+    if privacy_bridge.is_some() || settings.privacy.spoof_timezone {
         let privacy_settings = settings.privacy.clone();
         let proxy_url = if settings.mode == ProxyMode::Tun || kind.is_tunnel() {
             None
         } else {
             traffic::local_http_proxy(kind, profile, settings)
         };
-        eprintln!(
-            "Privacy bridge active at http://127.0.0.1:{bridge_port}/privacy (OS clock & GPS untouched)."
-        );
-        let worker_bridge = Arc::clone(bridge);
+        let worker_bridge = privacy_bridge.clone();
+        let tz_gen = systz::next_generation();
         thread::spawn(move || {
             thread::sleep(Duration::from_secs(2));
             if let Ok(info) = traffic::public_ip(proxy_url.as_deref()) {
-                worker_bridge.update(true, &privacy_settings, Some(&info));
+                if let Some(ref bridge) = worker_bridge {
+                    bridge.update(true, &privacy_settings, Some(&info));
+                }
+                if privacy_settings.spoof_timezone {
+                    match systz::apply_iana_for_generation(
+                        tz_gen,
+                        &info.timezone,
+                        info.utc_offset_seconds,
+                    ) {
+                        Ok(systz::ApplyOutcome::Changed { from, to, iana }) => {
+                            eprintln!(
+                                "System timezone changed: {from} -> {to} ({iana}); will restore on disconnect."
+                            );
+                        }
+                        Err(err) => {
+                            eprintln!("Warning: could not change system timezone: {err:#}");
+                        }
+                        _ => {}
+                    }
+                }
             }
         });
     }
