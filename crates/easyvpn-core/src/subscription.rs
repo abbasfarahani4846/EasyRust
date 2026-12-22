@@ -4,8 +4,17 @@ use anyhow::{anyhow, Context, Result};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub fn fetch(url: &str) -> Result<Vec<Profile>> {
-    let response = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(20))
+    fetch_with_proxy(url, None)
+}
+
+pub fn fetch_with_proxy(url: &str, proxy: Option<&str>) -> Result<Vec<Profile>> {
+    let mut builder = ureq::AgentBuilder::new().timeout(Duration::from_secs(20));
+    if let Some(proxy_url) = proxy {
+        if let Ok(p) = ureq::Proxy::new(proxy_url) {
+            builder = builder.proxy(p);
+        }
+    }
+    let response = builder
         .build()
         .get(url)
         .set(
@@ -20,7 +29,28 @@ pub fn fetch(url: &str) -> Result<Vec<Profile>> {
     Ok(crate::import::import_text(&text, None))
 }
 
+pub fn fetch_auto(url: &str, fallback_proxy: Option<&str>) -> Result<Vec<Profile>> {
+    match fetch_with_proxy(url, None) {
+        Ok(profiles) => Ok(profiles),
+        Err(direct_err) => {
+            if let Some(proxy) = fallback_proxy {
+                fetch_with_proxy(url, Some(proxy)).or(Err(direct_err))
+            } else {
+                Err(direct_err)
+            }
+        }
+    }
+}
+
 pub fn update(store: &mut Store, sub_id: &str) -> Result<usize> {
+    update_with_proxy(store, sub_id, None)
+}
+
+pub fn update_with_proxy(
+    store: &mut Store,
+    sub_id: &str,
+    fallback_proxy: Option<&str>,
+) -> Result<usize> {
     let url = store
         .subscriptions
         .iter()
@@ -30,7 +60,7 @@ pub fn update(store: &mut Store, sub_id: &str) -> Result<usize> {
         .clone();
 
     // Do all fallible work before changing the store.
-    let profiles = fetch(&url)?;
+    let profiles = fetch_auto(&url, fallback_proxy)?;
     let updated_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .context("system clock is before the Unix epoch")?
@@ -64,6 +94,7 @@ pub fn update(store: &mut Store, sub_id: &str) -> Result<usize> {
     if let Some(sub) = store.subscriptions.iter_mut().find(|sub| sub.id == sub_id) {
         sub.updated_at = updated_at;
     }
+    store.parser_version = crate::store::CURRENT_PARSER_VERSION;
     Ok(count)
 }
 

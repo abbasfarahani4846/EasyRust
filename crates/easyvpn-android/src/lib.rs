@@ -251,6 +251,22 @@ mod android {
 
         fn open_folder(&self, _path: &Path) {}
 
+        fn open_url(&self, url: &str) {
+            if let Err(error) = self.with_env(|env, activity| {
+                let class = env.get_object_class(activity)?;
+                let url = env.new_string(url)?;
+                env.call_static_method(
+                    &class,
+                    jni_str!("openUrl"),
+                    jni_sig!("(Ljava/lang/String;)V"),
+                    &[JValue::Object(&url)],
+                )?;
+                Ok(())
+            }) {
+                log::warn!("Opening URL failed: {error:#}");
+            }
+        }
+
         #[allow(clippy::too_many_arguments)]
         fn start_vpn(
             &self,
@@ -454,6 +470,7 @@ mod android {
             // SAFETY: AndroidApp's VM and activity are live for this invocation.
             let platform = unsafe { AndroidPlatform::new(&app)? };
             configure_paths(&platform)?;
+            easyvpn_core::diagnostics::install_panic_hook();
             let options = eframe::NativeOptions {
                 event_loop_builder: Some(Box::new(move |builder| {
                     use winit::platform::android::EventLoopBuilderExtAndroid;
@@ -484,6 +501,11 @@ mod android {
             .dns_addr(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)))
             .ipv6_enabled(false)
             .setup(false);
+        // Browsers and chat apps easily exceed tun2proxy's 200-session default.
+        args.max_sessions = 4096;
+        // Advertise the tunnel MSS so Android sends full-size TCP segments
+        // instead of falling back to a tiny default after the SYN-ACK.
+        args.tcp_mss = Some((mtu as u16).saturating_sub(40));
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -537,6 +559,10 @@ mod android {
                 Err(error) => {
                     let message = format!("{error:#}");
                     log::error!("startTun: {message}");
+                    *lock(tun_error()) = Some((
+                        TUN_GENERATION.load(Ordering::Acquire),
+                        message.clone(),
+                    ));
                     set_status(VpnStatus::Failed(message));
                     Ok(-1)
                 }

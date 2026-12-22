@@ -4,6 +4,7 @@ pub mod pages;
 pub mod platform;
 pub mod text;
 pub mod theme;
+pub mod tray;
 pub mod window;
 
 pub use platform::{Platform, VpnStatus};

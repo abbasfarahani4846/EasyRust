@@ -10,6 +10,7 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.PackageInstaller;
 import android.content.pm.PackageManager;
+import android.net.Uri;
 import android.net.VpnService;
 import android.os.Build;
 import android.os.Bundle;
@@ -51,15 +52,17 @@ public final class MainActivity extends NativeActivity {
         }
     };
 
-    private boolean awaitingVpnPermission;
-    private int pendingPort;
-    private int pendingStatsPort;
-    private long pendingSession;
-    private String pendingAllowed = "";
-    private String pendingDisallowed = "";
-    private String pendingServer = "";
-    private String pendingDetail = "";
-    private String pendingCore = "";
+    // Static so a VPN permission dialog survives Activity recreation in the
+    // same process and still delivers its result to the recreated instance.
+    private static boolean awaitingVpnPermission;
+    private static int pendingPort;
+    private static int pendingStatsPort;
+    private static long pendingSession;
+    private static String pendingAllowed = "";
+    private static String pendingDisallowed = "";
+    private static String pendingServer = "";
+    private static String pendingDetail = "";
+    private static String pendingCore = "";
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -209,9 +212,9 @@ public final class MainActivity extends NativeActivity {
                 launchVpnService();
             }
         } catch (RuntimeException error) {
-            awaitingVpnPermission = false;
-            pendingPort = 0;
-            Native.onVpnState(pendingSession, 4, error.toString());
+            long requestSession = pendingSession;
+            clearPendingVpn();
+            Native.onVpnState(requestSession, 4, error.toString());
         }
     }
 
@@ -247,31 +250,42 @@ public final class MainActivity extends NativeActivity {
             return;
         }
         if (resultCode == Activity.RESULT_OK) {
+            long session = pendingSession;
             try {
-                Native.onVpnState(pendingSession, 1, "");
+                Native.onVpnState(session, 1, "");
                 launchVpnService();
             } catch (RuntimeException error) {
-                Native.onVpnState(pendingSession, 4, error.toString());
+                pendingPort = 0;
+                pendingStatsPort = 0;
+                pendingSession = 0;
+                Native.onVpnState(session, 4, error.toString());
             }
         } else {
             pendingPort = 0;
+            pendingStatsPort = 0;
             Native.onVpnState(pendingSession, 3, "permission denied");
             pendingSession = 0;
         }
     }
 
+    private static void clearPendingVpn() {
+        pendingPort = 0;
+        pendingStatsPort = 0;
+        pendingSession = 0;
+        awaitingVpnPermission = false;
+    }
+
     public static void stopVpn() {
         final MainActivity activity = instance;
         if (activity == null) {
+            clearPendingVpn();
             stopVpnWithContext(applicationContext);
             return;
         }
         activity.runOnUiThread(new Runnable() {
             @Override
             public void run() {
-                activity.pendingPort = 0;
-                activity.pendingSession = 0;
-                activity.awaitingVpnPermission = false;
+                clearPendingVpn();
                 stopVpnWithContext(activity);
             }
         });
@@ -329,6 +343,28 @@ public final class MainActivity extends NativeActivity {
                     PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_MUTABLE);
             session.commit(result.getIntentSender());
         }
+    }
+
+    public static void openUrl(final String url) {
+        if (url == null || url.trim().isEmpty()) {
+            return;
+        }
+        final MainActivity activity = instance;
+        if (activity == null) {
+            return;
+        }
+        activity.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    activity.startActivity(intent);
+                } catch (RuntimeException error) {
+                    Log.e(TAG, "Cannot open URL", error);
+                }
+            }
+        });
     }
 
     public static void moveToBackground() {

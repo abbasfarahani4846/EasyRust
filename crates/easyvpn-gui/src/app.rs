@@ -12,16 +12,16 @@ use std::{
 use anyhow::{Context, Result};
 use easyvpn_core::{
     core::{self, Connection},
-    download, import, link, ping, privacy,
+    diagnostics, dns, download, import, link, ping, privacy,
     rules::{self, BypassSource},
-    store::{self, Store},
+    store::{self, Store, CURRENT_PARSER_VERSION},
     subscription, sysproxy, systz, traffic, update, CoreKind, DefaultRoute, Profile, Protocol, ProxyMode,
     RoutingMode, Rule, RuleAction, RuleKind, Settings,
 };
 use eframe::egui;
 use crate::{
     flags::FlagCache, pages, platform::{self, Platform, VpnStatus},
-    text::display_name, theme, window::WindowState,
+    text::display_name, theme, tray::{TrayAction, TrayIcon, TrayStatus}, window::WindowState,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -243,6 +243,15 @@ fn connection_hint(logs: &[String]) -> Option<&'static str> {
             || lower.contains("unauthorized")
         {
             return Some("the server rejected the account — update the subscription");
+        }
+        if lower.contains("dns: exchange failed")
+            || lower.contains("read response: eof")
+            || lower.contains("unexpected eof")
+            || lower.ends_with(": eof")
+        {
+            return Some(
+                "the server closed the connection (EOF) — server encryption or settings may have changed; update the subscription",
+            );
         }
         if lower.contains("connection refused")
             || lower.contains("no route to host")
@@ -516,6 +525,13 @@ pub struct App {
     pub location_info: Option<traffic::IpInfo>,
     pub privacy_bridge: Option<privacy::PrivacyBridge>,
     pub flags: FlagCache,
+    tray: Option<TrayIcon>,
+    really_quit: bool,
+    last_error: String,
+    fallback_base: Option<(Profile, Settings)>,
+    fallback_queue: Vec<dns::FallbackCandidate>,
+    fallback_pending: Option<(Profile, Settings, &'static str)>,
+    fallback_active_label: Option<&'static str>,
     generation: u64,
     telemetry_stop: Option<Arc<AtomicBool>>,
     context: egui::Context,
@@ -536,6 +552,12 @@ impl App {
         }
         let window = if mobile { WindowState::default() } else { WindowState::load() };
         let (sender, receiver) = mpsc::channel();
+        let tray = if !mobile {
+            let wake_ctx = cc.egui_ctx.clone();
+            TrayIcon::start(Arc::new(move || wake_ctx.request_repaint()))
+        } else {
+            None
+        };
         let mut app = Self {
             store, window, platform: Arc::from(platform), sender, receiver,
             process: Arc::new(Mutex::new(None)),
@@ -565,6 +587,13 @@ impl App {
             location_info: None,
             privacy_bridge: privacy::PrivacyBridge::start(privacy::DEFAULT_BRIDGE_PORT).ok(),
             flags: FlagCache::default(),
+            tray,
+            really_quit: false,
+            last_error: String::new(),
+            fallback_base: None,
+            fallback_queue: Vec::new(),
+            fallback_pending: None,
+            fallback_active_label: None,
             generation: 0, telemetry_stop: None, context: cc.egui_ctx.clone(),
         };
         platform::install_clipboard(&cc.egui_ctx, app.platform.clone());
@@ -572,12 +601,41 @@ impl App {
         let wake_ctx = cc.egui_ctx.clone();
         app.platform.set_wake(Arc::new(move || wake_ctx.request_repaint()));
         app.sync_core();
+        let reclaimed = core::reclaim_stale_cores();
+        if reclaimed > 0 {
+            app.logs.push(format!(
+                "[info] Cleaned up {reclaimed} leftover EasyVpn core process(es) from a previous session"
+            ));
+            diagnostics::append_log("INFO", "recovery", &format!("Reclaimed {reclaimed} stale core process(es)"));
+        }
         if !mobile {
+            if sysproxy::restore_if_stale() {
+                app.logs.push("[info] Restored stale system proxy from a previous session".into());
+                diagnostics::append_log("INFO", "recovery", "Cleared stale system proxy");
+            }
             if let Ok(Some(tz)) = systz::restore_if_stale() {
                 app.logs.push(format!("[info] Restored system timezone from previous session: {tz}"));
             }
         }
+        if let Some((path, _)) = diagnostics::latest_crash_summary() {
+            app.logs.push(format!(
+                "[warn] Previous crash log found ({}). Use Logs → Report Bug (GitHub) to share it.",
+                path.file_name().and_then(|n| n.to_str()).unwrap_or("crash.log")
+            ));
+        }
         app.sync_privacy_bridge();
+        if app.store.needs_subscription_refresh() {
+            app.logs.push(
+                "[info] Parser updated for new protocol features — refreshing subscriptions automatically…".into(),
+            );
+            diagnostics::append_log("INFO", "migration", "Auto-refreshing subscriptions after parser upgrade");
+            app.update_subscriptions(None, &cc.egui_ctx);
+        } else if app.store.parser_version < CURRENT_PARSER_VERSION {
+            app.store.parser_version = CURRENT_PARSER_VERSION;
+            if !first_run {
+                app.save();
+            }
+        }
         if mobile && first_run { app.save(); }
         app.ensure_bypass_country(&cc.egui_ctx);
         app
@@ -771,6 +829,53 @@ impl App {
         self.platform.clipboard_set(&text);
         self.status = "Copied to clipboard".into();
     }
+    fn diagnostic_context(&self) -> diagnostics::DiagnosticContext {
+        let s = &self.store.settings;
+        diagnostics::DiagnosticContext {
+            app_version: env!("CARGO_PKG_VERSION").into(),
+            core: s.core.name().into(),
+            mode: format!("{:?}", s.mode).to_ascii_lowercase(),
+            routing: format!("{:?}", s.routing).to_ascii_lowercase(),
+            privacy_summary: format!(
+                "tz={}, gps={}, webrtc={}",
+                s.privacy.spoof_timezone, s.privacy.spoof_gps, s.privacy.block_webrtc
+            ),
+            last_error: self.last_error.clone(),
+            recent_logs: self.logs.clone(),
+        }
+    }
+    pub fn export_diagnostics(&mut self) {
+        let ctx = self.diagnostic_context();
+        match diagnostics::export_report(&ctx) {
+            Ok(path) => {
+                self.platform.clipboard_set(&path.display().to_string());
+                if !self.platform.is_mobile() {
+                    self.platform.open_folder(&diagnostics::logs_dir());
+                }
+                self.status = format!("Diagnostic report saved: {}", path.display());
+            }
+            Err(error) => {
+                self.status = format!("Could not export report: {error:#}");
+            }
+        }
+    }
+    pub fn report_bug_on_github(&mut self) {
+        let ctx = self.diagnostic_context();
+        let report = diagnostics::build_report(&ctx);
+        self.platform.clipboard_set(&report);
+        let title = if self.last_error.trim().is_empty() {
+            format!("[Bug] EasyVpn v{} ({})", env!("CARGO_PKG_VERSION"), std::env::consts::OS)
+        } else {
+            let short: String = diagnostics::sanitize_text(self.last_error.trim())
+                .chars()
+                .take(72)
+                .collect();
+            format!("[Bug] {short}")
+        };
+        let url = diagnostics::github_issue_url(&title, &report);
+        self.platform.open_url(&url);
+        self.status = "Opened GitHub issue (sanitized report copied to clipboard)".into();
+    }
     pub fn copy_profile(&mut self, profile: &Profile) {
         match link::to_link(profile) {
             Ok(text) => self.copy_text(text),
@@ -950,12 +1055,15 @@ impl App {
         self.updating_subscriptions = true;
         self.updating_ids = ids.clone();
         let mut snapshot = self.store.clone();
+        let proxy = self.tunnel_proxy();
         let sender = self.sender.clone();
         let ctx = ctx.clone();
         thread::spawn(move || {
             let mut results = Vec::new();
             for id in ids {
-                let result = subscription::update(&mut snapshot, &id).map(|_| snapshot.clone()).map_err(|e| format!("{e:#}"));
+                let result = subscription::update_with_proxy(&mut snapshot, &id, proxy.as_deref())
+                    .map(|_| snapshot.clone())
+                    .map_err(|e| format!("{e:#}"));
                 results.push((id, result));
             }
             let _ = sender.send(Event::Subscriptions(results)); ctx.request_repaint();
@@ -1033,11 +1141,20 @@ impl App {
         }
         self.queued_connect = false; self.retry_config = None; self.retry_at = None;
         self.reconnect_attempt = 0;
+        self.fallback_pending = None;
+        self.fallback_active_label = None;
         self.sync_core();
         let Some(profile) = self.store.selected_profile().cloned() else {
             self.status = "Add and select a configuration first".into(); return;
         };
         let settings = self.store.settings.clone();
+        if profile.protocol != Some(Protocol::Custom) && !settings.core.is_tunnel() {
+            self.fallback_queue = dns::build_fallback_chain(&settings, &profile);
+            self.fallback_base = Some((profile.clone(), settings.clone()));
+        } else {
+            self.fallback_queue.clear();
+            self.fallback_base = None;
+        }
         self.start_connection(profile, settings, ctx);
     }
     fn start_connection(&mut self, profile: Profile, mut settings: Settings, ctx: &egui::Context) {
@@ -1079,7 +1196,10 @@ impl App {
         self.pending_vpn = None; self.platform_vpn_active = false; self.connecting = true;
         self.conn_state = ConnState::Connecting { since: Instant::now() };
         self.failed_at = None; self.health_failures = 0; self.active_config = None;
-        if self.retry_config.is_none() { self.logs.clear(); self.last_core_logs.clear(); }
+        if self.retry_config.is_none() && self.fallback_active_label.is_none() {
+            self.logs.clear();
+            self.last_core_logs.clear();
+        }
         self.location = "Checking…".into();
         self.location_detail.clear(); self.location_country_code.clear(); self.status.clear();
         if settings.mixed_port != configured_port {
@@ -1119,6 +1239,13 @@ impl App {
         });
     }
     pub fn disconnect(&mut self) {
+        self.fallback_base = None;
+        self.fallback_queue.clear();
+        self.fallback_pending = None;
+        self.fallback_active_label = None;
+        self.disconnect_internal();
+    }
+    fn disconnect_internal(&mut self) {
         self.queued_connect = false; self.quick_hide = false;
         self.retry_config = None; self.retry_at = None;
         self.reconnect_attempt = 0;
@@ -1144,11 +1271,41 @@ impl App {
         self.sync_privacy_bridge();
         self.status.clear();
     }
+    fn try_next_fallback(&mut self, reason: &str) -> bool {
+        if self.fallback_queue.is_empty() {
+            return false;
+        }
+        let Some((profile, base_settings)) = self.fallback_base.clone() else {
+            return false;
+        };
+        let candidate = self.fallback_queue.remove(0);
+        let next_settings = candidate.apply(&base_settings);
+        let label = candidate.label;
+        self.logs.push(format!(
+            "[warn] {reason} — auto-testing fallback: {label} (remote={}, direct={}, fragment={}, fakedns={})",
+            next_settings.remote_dns,
+            next_settings.direct_dns,
+            next_settings.anti_dpi.tls_fragment,
+            next_settings.anti_dpi.fake_dns,
+        ));
+        diagnostics::append_log("INFO", "fallback", &format!("{reason} -> trying {label}"));
+        self.disconnect_internal();
+        self.fallback_active_label = Some(label);
+        self.fallback_pending = Some((profile, next_settings, label));
+        self.connecting = true;
+        self.conn_state = ConnState::Connecting { since: Instant::now() };
+        self.location = format!("Trying {label}…");
+        self.status = format!("Retrying with {label}…");
+        true
+    }
     fn fail_connection(&mut self, error: String) {
+        self.last_error = error.clone();
+        diagnostics::append_log("ERROR", "connect", &error);
         self.logs.push(format!("[error] {error}")); self.disconnect();
         self.conn_state = ConnState::Failed; self.failed_at = Some(Instant::now());
         let hint = connection_hint(&self.logs);
         if let Some(hint) = hint {
+            diagnostics::append_log("INFO", "hint", hint);
             self.logs.push(format!("[error] Likely cause: {hint}"));
             self.status = format!("Connection failed: {hint} — see Logs");
         } else {
@@ -1196,7 +1353,15 @@ impl App {
         {
             return;
         }
-        if let Some(config) = self.retry_config.clone() {
+        if let Some((profile, settings, label)) = self.fallback_pending.take() {
+            self.fallback_active_label = Some(label);
+            self.start_connection(profile, settings, ctx);
+            if self.starting_generation.is_none() {
+                self.connecting = false;
+                self.conn_state = ConnState::Failed;
+                self.failed_at = Some(Instant::now());
+            }
+        } else if let Some(config) = self.retry_config.clone() {
             if self.retry_at.is_some_and(|at| Instant::now() < at) {
                 ctx.request_repaint_after(Duration::from_millis(100));
             } else if self.retry_at.take().is_some() {
@@ -1221,6 +1386,13 @@ impl App {
         self.retry_config = None; self.retry_at = None; self.queued_connect = false;
         self.session_start = Some(Instant::now());
         self.logs.push(format!("[info] Connection verified: {rtt_ms} ms"));
+        if let Some(label) = self.fallback_active_label.take() {
+            self.logs.push(format!("[info] Connected automatically via fallback: {label}"));
+            self.status = format!("Connected via {label}");
+        }
+        self.fallback_queue.clear();
+        self.fallback_base = None;
+        self.fallback_pending = None;
         self.sync_privacy_bridge();
         if let Some((kind, profile, settings)) = self.active_config.clone() {
             if self.store.last_connected.as_deref() != Some(&profile.id) {
@@ -1265,9 +1437,13 @@ impl App {
                 }
                 VpnStatus::Failed(message) => self.fail_connection(format!("Android VPN: {message}")),
                 VpnStatus::AwaitingPermission => {
-                    // User thinking time in the system dialog is not a VPN timeout.
-                    self.pending_vpn = Some((Instant::now(), rtt_ms));
-                    ctx.request_repaint_after(Duration::from_millis(250));
+                    // Give the user generous time in the system dialog, but do
+                    // not hang forever if its result is lost (activity rebuild).
+                    if since.elapsed() >= Duration::from_secs(180) {
+                        self.fail_connection("VPN permission dialog was not completed".into());
+                    } else {
+                        ctx.request_repaint_after(Duration::from_millis(250));
+                    }
                 }
                 VpnStatus::Idle | VpnStatus::Starting => {
                     if since.elapsed() >= Duration::from_secs(15) {
@@ -1355,9 +1531,16 @@ impl App {
                 }
                 Event::UpdateDownloaded(result) => {
                     self.update_busy = false;
-                    self.update_status = match result.and_then(|path| self.platform.install_update(&path).map_err(|e| format!("{e:#}"))) {
+                    let installed = result.and_then(|path| self.platform.install_update(&path).map_err(|e| format!("{e:#}")));
+                    if installed.is_ok() && !self.platform.is_mobile() {
+                        self.really_quit = true;
+                    }
+                    self.update_status = match installed {
                         Ok(()) => "Installing update… confirm in the system dialog".into(),
-                        Err(error) => format!("Update failed: {error}"),
+                        Err(error) => {
+                            diagnostics::append_log("ERROR", "update", &error);
+                            format!("Update failed: {error}")
+                        }
                     };
                 }
                 Event::Imported(profiles, errors) => { self.importing_files = false; self.add_imported(profiles, errors); }
@@ -1418,7 +1601,13 @@ impl App {
                         }
                     }
                     self.status = if smart { format!("Subscription added · {count} servers") } else { format!("Updated {count} servers") };
-                    if !errors.is_empty() { self.status.push_str(&format!("; error: {}", errors.join("; "))); }
+                    if errors.is_empty() && count > 0 {
+                        self.store.parser_version = CURRENT_PARSER_VERSION;
+                    }
+                    if !errors.is_empty() {
+                        diagnostics::append_log("ERROR", "subscription", &errors.join("; "));
+                        self.status.push_str(&format!("; error: {}", errors.join("; ")));
+                    }
                     self.sync_core(); self.save();
                     self.queued_subscription_ids.retain(|id| self.store.subscriptions.iter().any(|sub| &sub.id == id));
                     if !self.queued_subscription_ids.is_empty() {
@@ -1475,7 +1664,16 @@ impl App {
                         Err(error) if self.retry_config.is_some() => {
                             self.recover_connection(&format!("Server verification failed: {error}"));
                         }
-                        Err(error) => self.fail_connection(error),
+                        Err(error) => {
+                            if !self.try_next_fallback(&error) {
+                                let final_msg = if self.fallback_active_label.is_some() {
+                                    format!("{error} (tested all fallback DNS & anti-DPI options)")
+                                } else {
+                                    error
+                                };
+                                self.fail_connection(final_msg);
+                            }
+                        }
                     }
                 }
                 Event::Health(generation, result) if generation == self.generation => {
@@ -1490,6 +1688,7 @@ impl App {
                     if let Err(error) = &result { self.logs.push(format!("[warn] Health check failed: {error}")); }
                     self.conn_state = health_transition(&self.conn_state, &mut self.health_failures, &result, Instant::now());
                     if !was_lost && matches!(self.conn_state, ConnState::Lost { .. }) {
+                        diagnostics::append_log("WARN", "health", "Connection lost — retrying");
                         self.location_request = self.location_request.wrapping_add(1); self.location = "Connection lost".into();
                         self.location_detail.clear(); self.location_country_code.clear(); self.location_info = None;
                         self.sync_privacy_bridge();
@@ -1598,14 +1797,101 @@ impl App {
     #[cfg(windows)]
     fn restart_as_admin(&mut self, ctx: &egui::Context) {
         match launch_elevated() {
-            Ok(()) => { self.save(); self.disconnect(); ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
+            Ok(()) => {
+                self.really_quit = true;
+                self.save();
+                self.disconnect();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
             Err(error) => self.status = format!("Could not restart as administrator: {error:#}"),
         }
     }
+    fn hide_to_tray(&self, ctx: &egui::Context) -> bool {
+        if self.platform.is_mobile() || !self.store.settings.minimize_to_tray || self.really_quit {
+            return false;
+        }
+        let Some(tray) = &self.tray else { return false; };
+        if !tray.hide_main_window() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+        true
+    }
+    fn poll_tray(&mut self, ctx: &egui::Context) {
+        let mut actions = Vec::new();
+        let mut quit_flag = false;
+        if let Some(tray) = &self.tray {
+            tray.capture_main_window();
+            quit_flag = tray.quit_requested();
+            while let Some(action) = tray.poll() {
+                actions.push(action);
+            }
+        }
+        if quit_flag {
+            self.really_quit = true;
+        }
+        for action in actions {
+            match action {
+                TrayAction::Show => {
+                    if let Some(tray) = &self.tray {
+                        tray.show_main_window();
+                    }
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                TrayAction::ToggleConnect => {
+                    self.toggle_connection(ctx);
+                }
+                TrayAction::Quit => {
+                    self.really_quit = true;
+                    self.save();
+                    self.disconnect();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+        if let Some(tray) = &self.tray {
+            let server = self
+                .store
+                .selected_profile()
+                .map(|p| p.name.as_str())
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or("EasyVpn");
+            let (status, tip) = match self.conn_state {
+                ConnState::Connected { rtt_ms } => (
+                    TrayStatus::Connected,
+                    format!("EasyVpn — Connected ({server}, {rtt_ms} ms)"),
+                ),
+                ConnState::Connecting { .. } | ConnState::Verifying { .. } => (
+                    TrayStatus::Connecting,
+                    format!("EasyVpn — Connecting ({server})"),
+                ),
+                ConnState::Lost { .. } => (
+                    TrayStatus::Lost,
+                    format!("EasyVpn — Connection lost ({server})"),
+                ),
+                ConnState::Disconnected | ConnState::Failed => (
+                    TrayStatus::Disconnected,
+                    "EasyVpn — Disconnected".to_owned(),
+                ),
+            };
+            tray.update(status, &tip);
+        }
+    }
     fn window_controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let close_tip = if self.store.settings.minimize_to_tray && self.tray.is_some() {
+            "Minimize to tray"
+        } else {
+            "Close"
+        };
         ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 30.0_f32), egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 4.0_f32;
-            if theme::window_control(ui, true).on_hover_text("Close").clicked() { ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
+            if theme::window_control(ui, true).on_hover_text(close_tip).clicked() {
+                if !self.hide_to_tray(ctx) {
+                    self.really_quit = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
             if theme::window_control(ui, false).on_hover_text("Minimize").clicked() { ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)); }
             if theme::expand_control(ui).on_hover_text("Mini mode").clicked() { self.window.toggle(ctx); }
         });
@@ -1708,7 +1994,17 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let mobile = self.platform.is_mobile();
         platform::install_clipboard(ctx, self.platform.clone());
-        if !mobile { self.window.begin_frame(ctx); }
+        if !mobile {
+            self.window.begin_frame(ctx);
+            self.poll_tray(ctx);
+            if ctx.input(|i| i.viewport().close_requested()) {
+                if !self.really_quit && self.hide_to_tray(ctx) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                } else {
+                    self.really_quit = true;
+                }
+            }
+        }
         self.receive_events(ctx);
         if self.platform.take_quick_connect() { self.quick_connect(ctx); }
         self.poll_connection_lifecycle(ctx); self.handle_back(); self.poll_qr_scan(ctx); self.poll_platform_vpn(ctx); self.ensure_bypass_country(ctx);
@@ -1776,7 +2072,10 @@ impl eframe::App for App {
         });
         self.capture_toast();
         if let Some(toast) = &self.toast {
-            if toast.since.elapsed() < Duration::from_secs(3) {
+            // The admin-elevation action stays visible until clicked (or another
+            // status replaces it), so a missed 3-second toast is not a dead end.
+            let sticky_admin = toast.restart_as_admin;
+            if sticky_admin || toast.since.elapsed() < Duration::from_secs(3) {
                 let restart = toast.restart_as_admin;
                 let see_logs = toast.see_logs;
                 let action = if restart { Some("Restart as admin") } else if see_logs { Some("See Logs") } else { None };
@@ -1786,7 +2085,7 @@ impl eframe::App for App {
                     #[cfg(windows)]
                     if restart { self.restart_as_admin(ctx); }
                 }
-                ctx.request_repaint_after(Duration::from_millis(100));
+                if !sticky_admin { ctx.request_repaint_after(Duration::from_millis(100)); }
             } else { self.toast = None; }
         }
         if mobile {
@@ -1830,8 +2129,13 @@ fn launch_elevated() -> Result<()> {
     let executable = std::env::current_exe().context("Finding current executable")?;
     let file: Vec<u16> = executable.as_os_str().encode_wide().chain(Some(0)).collect();
     let operation: Vec<u16> = "runas".encode_utf16().chain(Some(0)).collect();
+    // Keep the original user's profiles/cores even when UAC elevates with a
+    // different administrator account and %APPDATA% changes.
+    let data_dir = easyvpn_core::store::data_dir();
+    let params_text = format!("--takeover --data-dir \"{}\"", data_dir.display());
+    let params: Vec<u16> = std::ffi::OsStr::new(&params_text).encode_wide().chain(Some(0)).collect();
     let result = unsafe {
-        ShellExecuteW(std::ptr::null_mut(), operation.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), 1)
+        ShellExecuteW(std::ptr::null_mut(), operation.as_ptr(), file.as_ptr(), params.as_ptr(), std::ptr::null(), 1)
     } as isize;
     anyhow::ensure!(result > 32, "Windows elevation was cancelled or failed (code {result})");
     Ok(())

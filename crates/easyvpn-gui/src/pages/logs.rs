@@ -50,6 +50,8 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     ui.horizontal_wrapped(|ui| {
         if theme::secondary(ui, "Copy", false).clicked() { app.copy_text(app.logs.join("\n")); }
         if theme::secondary(ui, "Clear", true).clicked() { app.logs.clear(); }
+        if theme::secondary(ui, "Export Report", false).clicked() { app.export_diagnostics(); }
+        if theme::primary(ui, "Report Bug (GitHub)").clicked() { app.report_bug_on_github(); }
     });
     // The surrounding page scroll has an unbounded content height. Derive the
     // inner log viewport from the actual window instead.

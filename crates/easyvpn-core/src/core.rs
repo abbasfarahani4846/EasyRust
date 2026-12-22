@@ -109,6 +109,37 @@ fn check_elevation(s: &Settings) -> Result<()> {
     Ok(())
 }
 
+fn is_default_interface_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    [
+        "missing default interface",
+        "default interface",
+        "auto detect interface",
+        "interface not found",
+        "get empty name",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// On a multi-adapter or stale-NIC Windows machine `auto_detect_interface`
+/// can fail or pick the wrong adapter. If the user kept "Auto", retry with the
+/// interface our own IpHelper probe considers active. An explicit user choice
+/// is never overridden.
+fn interface_fallback_settings(
+    base: &Settings,
+    error: &str,
+    active_interface: Option<&str>,
+) -> Settings {
+    let mut settings = base.clone();
+    if settings.default_interface.is_none() && is_default_interface_error(error) {
+        if let Some(name) = active_interface.filter(|name| !name.trim().is_empty()) {
+            settings.default_interface = Some(name.to_owned());
+        }
+    }
+    settings
+}
+
 fn run_directory(name: &str) -> PathBuf {
     crate::store::data_dir().join("run").join(name)
 }
@@ -329,49 +360,126 @@ fn is_managed_executable(exe: &Path) -> bool {
     false
 }
 
-/// Never trust a stale PID alone: it could now refer to an unrelated program.
-fn cleanup_orphan(pid_file: &Path) -> Result<()> {
-    if let Some(pid) = read_pid(pid_file).filter(|pid| *pid != 0 && *pid != std::process::id()) {
-        if let Some(exe) = process_exe(pid) {
-            if is_managed_executable(&exe) {
-                #[cfg(windows)]
-                let mut command = {
-                    use std::os::windows::process::CommandExt;
-                    let mut command = Command::new("taskkill");
-                    command.args(["/F", "/PID", &pid.to_string()]);
-                    command.creation_flags(0x08000000);
-                    command
-                };
-                #[cfg(not(windows))]
-                let mut command = {
-                    let mut command = Command::new("kill");
-                    command.args(["-9", &pid.to_string()]);
-                    command
-                };
-                let status = command
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .context("terminating orphaned core")?;
-                if !status.success() && process_exe(pid).is_some() {
-                    bail!("Could not stop orphaned core process {pid}");
-                }
-                // Killing is asynchronous. Wait briefly for listening sockets
-                // to disappear before performing the port preflight.
-                for _ in 0..40 {
-                    if process_exe(pid).is_none() {
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(25));
-                }
+/// Terminates a single verified managed core PID and waits briefly for it to exit.
+fn kill_managed_pid(pid: u32) -> Result<bool> {
+    if pid == 0 || pid == std::process::id() {
+        return Ok(false);
+    }
+    let Some(exe) = process_exe(pid) else {
+        return Ok(false);
+    };
+    if !is_managed_executable(&exe) {
+        return Ok(false);
+    }
+    #[cfg(windows)]
+    {
+        if !windows::terminate_pid(pid) {
+            use std::os::windows::process::CommandExt;
+            let mut command = Command::new("taskkill");
+            command.args(["/F", "/PID", &pid.to_string()]);
+            command.creation_flags(0x08000000);
+            let status = command
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .context("terminating orphaned core")?;
+            if !status.success() && process_exe(pid).is_some() {
+                bail!("Could not stop orphaned core process {pid}");
             }
         }
+    }
+    #[cfg(not(windows))]
+    {
+        let mut command = Command::new("kill");
+        command.args(["-9", &pid.to_string()]);
+        let status = command
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .context("terminating orphaned core")?;
+        if !status.success() && process_exe(pid).is_some() {
+            bail!("Could not stop orphaned core process {pid}");
+        }
+    }
+    // Killing is asynchronous. Wait briefly for listening sockets and TUN
+    // adapters to disappear before performing preflight checks.
+    for _ in 0..40 {
+        if process_exe(pid).is_none() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    Ok(true)
+}
+
+/// Never trust a stale PID alone: it could now refer to an unrelated program.
+fn cleanup_orphan(pid_file: &Path) -> Result<()> {
+    if let Some(pid) = read_pid(pid_file) {
+        let _ = kill_managed_pid(pid)?;
     }
     match std::fs::remove_file(pid_file) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error).context("removing stale core pid file"),
     }
+}
+
+/// Enumerates all running PIDs whose executable lives strictly inside EasyVpn's
+/// own managed `cores/` directory. Never returns unrelated system or user apps.
+fn list_managed_core_pids() -> Vec<u32> {
+    let me = std::process::id();
+    #[cfg(windows)]
+    {
+        windows::all_pids()
+            .into_iter()
+            .filter(|&pid| pid != 0 && pid != me)
+            .filter(|&pid| process_exe(pid).is_some_and(|exe| is_managed_executable(&exe)))
+            .collect()
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return Vec::new();
+        };
+        entries
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+            .filter(|&pid| pid != 0 && pid != me)
+            .filter(|&pid| process_exe(pid).is_some_and(|exe| is_managed_executable(&exe)))
+            .collect()
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
+    {
+        let _ = me;
+        Vec::new()
+    }
+}
+
+/// Self-healing cleanup for any stale/orphaned EasyVpn core or TUN helper
+/// processes left behind after an unclean exit, crash, or detached tunnel.
+/// Only processes launched from EasyVpn's own managed core directory are killed.
+pub fn reclaim_stale_cores() -> usize {
+    let mut reclaimed = 0usize;
+    for name in ["sing-box-tun", "xray", "sing-box", "mihomo", "openvpn"] {
+        let pid_file = run_directory(name).join("pid");
+        if let Some(pid) = read_pid(&pid_file) {
+            if matches!(kill_managed_pid(pid), Ok(true)) {
+                reclaimed += 1;
+            }
+        }
+        let _ = std::fs::remove_file(&pid_file);
+    }
+    // Also sweep any EasyVpn-owned core/helper whose PID file was lost or overwritten.
+    for pid in list_managed_core_pids() {
+        if matches!(kill_managed_pid(pid), Ok(true)) {
+            reclaimed += 1;
+        }
+    }
+    if reclaimed > 0 {
+        // Give the OS a brief moment to tear down Wintun / sockets cleanly.
+        thread::sleep(Duration::from_millis(150));
+    }
+    reclaimed
 }
 
 /// Resolve before installing TUN routes, while the OS resolver can still reach
@@ -573,9 +681,10 @@ impl CoreProcess {
             {
                 return Ok(());
             }
-            if started.elapsed() >= Duration::from_millis(800) {
-                // Some cores open their listeners lazily. The connectivity probe
-                // keeps retrying, so a live but slow core need not delay startup longer.
+            if started.elapsed() >= Duration::from_millis(1500) {
+                // Some cores open their listeners lazily (or take longer on
+                // mobile CPUs while parsing large rule files). The connectivity
+                // probe keeps retrying, so a live core need not delay longer.
                 return Ok(());
             }
             thread::sleep(Duration::from_millis(25));
@@ -650,9 +759,44 @@ impl Connection {
             bail!("TUN mode needs the sing-box core — install it in Settings");
         }
 
+        // Proactively reclaim any leftover EasyVpn core or TUN helper from a
+        // previous crashed/detached session so stale tunnels never block startup.
+        reclaim_stale_cores();
+
+        let mut attempt_settings = s.clone();
+        let mut last_err = match Self::start_once(kind, p, &attempt_settings, needs_helper) {
+            Ok(conn) => return Ok(conn),
+            Err(error) => error,
+        };
+        // If an old TUN adapter or helper was still tearing down, sweep
+        // EasyVpn cores once more, wait, and retry cleanly. Each retry builds
+        // a fresh config with a new Wintun interface name.
+        let reclaimed = reclaim_stale_cores();
+        let transient = reclaimed > 0
+            || needs_helper
+            || s.mode == ProxyMode::Tun
+            || format!("{last_err:#}").to_ascii_lowercase().contains("in use");
+        if !transient {
+            return Err(last_err);
+        }
+        for attempt in 1..=2_u64 {
+            let message = format!("{last_err:#}");
+            attempt_settings = interface_fallback_settings(
+                &attempt_settings,
+                &message,
+                crate::netif::active_interface().as_deref(),
+            );
+            thread::sleep(Duration::from_millis(if attempt == 1 { 500 } else { 1000 }));
+            match Self::start_once(kind, p, &attempt_settings, needs_helper) {
+                Ok(conn) => return Ok(conn),
+                Err(error) => last_err = error,
+            }
+        }
+        Err(last_err)
+    }
+
+    fn start_once(kind: CoreKind, p: &Profile, s: &Settings, needs_helper: bool) -> Result<Self> {
         let helper_dir = run_directory("sing-box-tun");
-        // Always remove a previous helper, even when the next profile uses a
-        // different core/mode. Its stale routes could otherwise capture traffic.
         cleanup_orphan(&helper_dir.join("pid"))?;
         let server_ips = if needs_helper {
             resolve_tun_server(&p.address, p.port)?
@@ -760,6 +904,20 @@ mod windows {
         peak_job_memory_used: usize,
     }
 
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
+    }
+
     #[link(name = "kernel32")]
     extern "system" {
         fn CreateJobObjectW(attributes: *const c_void, name: *const u16) -> Handle;
@@ -771,6 +929,10 @@ mod windows {
         ) -> i32;
         fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
+        fn TerminateProcess(process: Handle, exit_code: u32) -> i32;
+        fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> Handle;
+        fn Process32FirstW(snapshot: Handle, entry: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(snapshot: Handle, entry: *mut ProcessEntry32W) -> i32;
         fn QueryFullProcessImageNameW(
             process: Handle,
             flags: u32,
@@ -831,6 +993,36 @@ mod windows {
         }
         buffer.truncate(length as usize);
         Some(PathBuf::from(std::ffi::OsString::from_wide(&buffer)))
+    }
+
+    pub(super) fn all_pids() -> Vec<u32> {
+        let raw = unsafe { CreateToolhelp32Snapshot(0x0000_0002, 0) };
+        if raw.is_null() || raw as isize == -1 {
+            return Vec::new();
+        }
+        let snapshot = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let mut entry: ProcessEntry32W = unsafe { std::mem::zeroed() };
+        entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+        let mut pids = Vec::new();
+        if unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) } != 0 {
+            loop {
+                pids.push(entry.th32_process_id);
+                if unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) } == 0 {
+                    break;
+                }
+            }
+        }
+        pids
+    }
+
+    pub(super) fn terminate_pid(pid: u32) -> bool {
+        // PROCESS_TERMINATE (0x0001)
+        let raw = unsafe { OpenProcess(0x0001, 0, pid) };
+        if raw.is_null() {
+            return false;
+        }
+        let process = unsafe { OwnedHandle::from_raw_handle(raw) };
+        unsafe { TerminateProcess(process.as_raw_handle(), 1) != 0 }
     }
 }
 
@@ -1090,5 +1282,29 @@ mod tests {
         cleanup_orphan(&path)?;
         assert!(!path.exists());
         Ok(())
+    }
+
+    #[test]
+    fn default_interface_failure_falls_back_only_when_auto() {
+        let base = Settings { default_interface: None, ..Settings::default() };
+        let error = "start inbound/tun: missing default interface";
+        let retried = interface_fallback_settings(&base, error, Some("Ethernet"));
+        assert_eq!(retried.default_interface.as_deref(), Some("Ethernet"));
+
+        // Unrelated failures must not pin the user's automatic interface choice.
+        let unrelated = interface_fallback_settings(&base, "core exited during startup", Some("Ethernet"));
+        assert!(unrelated.default_interface.is_none());
+
+        // An explicit user selection always wins.
+        let pinned = Settings {
+            default_interface: Some("Wi-Fi".into()),
+            ..Settings::default()
+        };
+        let kept = interface_fallback_settings(&pinned, error, Some("Ethernet"));
+        assert_eq!(kept.default_interface.as_deref(), Some("Wi-Fi"));
+
+        // No detected interface leaves automatic detection untouched.
+        let none = interface_fallback_settings(&base, error, None);
+        assert!(none.default_interface.is_none());
     }
 }

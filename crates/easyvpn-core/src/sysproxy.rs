@@ -1,4 +1,9 @@
 use anyhow::Result;
+use std::path::PathBuf;
+
+fn marker_path() -> PathBuf {
+    crate::store::data_dir().join("proxy-active.marker")
+}
 
 pub fn enable(host: &str, port: u16) -> Result<()> {
     #[cfg(not(target_os = "android"))]
@@ -6,11 +11,26 @@ pub fn enable(host: &str, port: u16) -> Result<()> {
         anyhow::ensure!(!host.is_empty(), "proxy host must not be empty");
         anyhow::ensure!(port != 0, "proxy port must not be zero");
     }
-    platform::enable(host, port)
+    platform::enable(host, port)?;
+    let _ = std::fs::write(marker_path(), format!("{host}:{port}\n"));
+    Ok(())
 }
 
 pub fn disable() -> Result<()> {
-    platform::disable()
+    let result = platform::disable();
+    let _ = std::fs::remove_file(marker_path());
+    result
+}
+
+/// If a previous EasyVpn process crashed or was force-killed while system proxy
+/// was active, disable the stale OS proxy so the user's internet isn't left broken.
+pub fn restore_if_stale() -> bool {
+    let marker = marker_path();
+    if !marker.is_file() {
+        return false;
+    }
+    let _ = disable();
+    true
 }
 
 #[cfg(target_os = "android")]

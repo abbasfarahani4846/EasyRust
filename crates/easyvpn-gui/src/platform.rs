@@ -22,6 +22,7 @@ pub trait Platform: Send + Sync {
     fn clipboard_set(&self, text: &str);
     fn pick_import_file(&self) -> Option<PathBuf>;
     fn open_folder(&self, path: &Path);
+    fn open_url(&self, _url: &str) {}
     #[allow(clippy::too_many_arguments)]
     fn start_vpn(
         &self,
@@ -138,6 +139,50 @@ impl Platform for DesktopPlatform {
         }
         #[cfg(target_os = "android")]
         let _ = path;
+    }
+
+    fn open_url(&self, url: &str) {
+        #[cfg(target_os = "windows")]
+        {
+            use std::{ffi::c_void, os::windows::ffi::OsStrExt};
+
+            #[link(name = "shell32")]
+            extern "system" {
+                fn ShellExecuteW(
+                    window: *mut c_void,
+                    operation: *const u16,
+                    file: *const u16,
+                    parameters: *const u16,
+                    directory: *const u16,
+                    show: i32,
+                ) -> *mut c_void;
+            }
+
+            let op: Vec<u16> = std::ffi::OsStr::new("open").encode_wide().chain(Some(0)).collect();
+            let target: Vec<u16> = std::ffi::OsStr::new(url).encode_wide().chain(Some(0)).collect();
+            std::thread::spawn(move || unsafe {
+                ShellExecuteW(
+                    std::ptr::null_mut(),
+                    op.as_ptr(),
+                    target.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    1,
+                );
+            });
+        }
+        #[cfg(all(not(target_os = "windows"), not(target_os = "android")))]
+        {
+            let url = url.to_owned();
+            std::thread::spawn(move || {
+                let program = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+                if let Ok(mut child) = std::process::Command::new(program).arg(url).spawn() {
+                    let _ = child.wait();
+                }
+            });
+        }
+        #[cfg(target_os = "android")]
+        let _ = url;
     }
 
     fn start_vpn(

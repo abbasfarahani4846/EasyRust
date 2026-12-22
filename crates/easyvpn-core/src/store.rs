@@ -22,6 +22,12 @@ pub fn new_id() -> String {
     format!("{:08x}", rand::thread_rng().gen::<u32>())
 }
 
+/// Monotonically increasing version of the link/subscription parser schema.
+/// Bump this whenever new link parameters (e.g. VLESS post-quantum `encryption=`,
+/// REALITY `pqv=`, XHTTP `extra=`) are added so existing stores refresh their
+/// subscriptions automatically after an upgrade.
+pub const CURRENT_PARSER_VERSION: u32 = 2;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Store {
@@ -31,6 +37,8 @@ pub struct Store {
     pub selected: Option<String>,
     /// Last profile that completed a real connection.
     pub last_connected: Option<String>,
+    /// Parser schema version last used to populate subscription profiles.
+    pub parser_version: u32,
 }
 
 /// Inspect presence, not the deserialized default: an explicit `mode` always
@@ -63,9 +71,16 @@ impl Store {
         match fs::read(&path) {
             Ok(bytes) => decode_store(&bytes)
                 .with_context(|| format!("parsing {}", path.display())),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self {
+                parser_version: CURRENT_PARSER_VERSION,
+                ..Self::default()
+            }),
             Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
         }
+    }
+
+    pub fn needs_subscription_refresh(&self) -> bool {
+        self.parser_version < CURRENT_PARSER_VERSION && !self.subscriptions.is_empty()
     }
 
     pub fn save(&self) -> Result<()> {

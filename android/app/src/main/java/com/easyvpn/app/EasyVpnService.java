@@ -44,7 +44,7 @@ public final class EasyVpnService extends VpnService {
     private static final String TAG = "EasyVpn";
     private static final String CHANNEL_ID = "vpn";
     private static final int NOTIFICATION_ID = 1;
-    private static final int MTU = 1500;
+    private static final int MTU = 1400;
     private static volatile EasyVpnService instance;
     private static volatile boolean serviceActive;
     private static volatile String activeServer = "";
@@ -155,6 +155,9 @@ public final class EasyVpnService extends VpnService {
                     .addAddress("172.19.0.1", 30)
                     .addRoute("0.0.0.0", 0)
                     .addDnsServer("1.1.1.1");
+            if (Build.VERSION.SDK_INT >= 29) {
+                builder.setMetered(false);
+            }
 
             Set<String> allowed = packages(intent.getStringExtra(EXTRA_ALLOWED));
             Set<String> disallowed = packages(intent.getStringExtra(EXTRA_DISALLOWED));
@@ -211,7 +214,11 @@ public final class EasyVpnService extends VpnService {
             nativeStarted = true;
             int result = Native.startTun(tun.getFd(), port, MTU);
             if (result != 0) {
-                throw new IllegalStateException("TUN forwarding failed: " + result);
+                String detail = Native.takeTunError();
+                throw new IllegalStateException(
+                        detail != null && !detail.trim().isEmpty()
+                                ? detail
+                                : "TUN forwarding failed: " + result);
             }
             Native.onVpnState(activeSession, 2, "");
             updateNotification("CONNECTED", lastDownloadText, lastUploadText);

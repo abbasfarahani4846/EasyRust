@@ -1,7 +1,7 @@
 //! sing-box 1.12+ configuration.
 
 use super::{
-    cipher, comma_list, dns_ip, listen, put_nonempty, validate, GEO_ASSIST_DOMAINS,
+    cipher, comma_list, listen, put_nonempty, validate, GEO_ASSIST_DOMAINS,
     WEBRTC_STUN_DOMAINS, WEBRTC_STUN_PORTS_LIST, WEBRTC_STUN_PORT_RANGE,
 };
 use crate::profile::{
@@ -21,12 +21,12 @@ pub fn build(p: &Profile, s: &Settings) -> Result<Value> {
 pub fn build_with(p: &Profile, s: &Settings, entries: &RuleEntries) -> Result<Value> {
     let protocol = validate(CoreKind::SingBox, p, s)?;
     let stats_port = s.mixed_port.checked_add(2).context("stats port overflows u16")?;
-    let proxy = outbound(p, protocol)?;
+    let proxy = outbound(p, protocol, s)?;
     let tun = s.mode == ProxyMode::Tun;
     let mut inbounds = vec![json!({
         "type":"mixed","tag":"mixed-in","listen":listen(s),"listen_port":s.mixed_port
     })];
-    if tun { inbounds.push(tun_inbound()); }
+    if tun { inbounds.push(tun_inbound(&super::unique_tun_name())); }
     let mut rules = vec![
         json!({"action":"sniff"}),
         json!({"protocol":"dns","action":"hijack-dns"}),
@@ -62,24 +62,20 @@ pub fn build_with(p: &Profile, s: &Settings, entries: &RuleEntries) -> Result<Va
             "domain_suffix":["local","localhost"],"action":"route","server":"direct"
         }));
     }
-    if !entries.suffixes.is_empty() {
-        dns_rules.push(json!({"domain_suffix":entries.suffixes,"action":"route","server":"direct"}));
-    }
-    if !entries.full.is_empty() {
-        dns_rules.push(json!({"domain":entries.full,"action":"route","server":"direct"}));
+    if !entries.suffixes.is_empty() || !entries.full.is_empty() {
+        dns_rules.push(json!({"rule_set":["bypass"],"action":"route","server":"direct"}));
     }
     if crate::rules::legacy_iran(s, entries) {
         dns_rules.push(json!({"domain_suffix":["ir"],"action":"route","server":"direct"}));
     }
-    let backup_remote = backup_remote_dns(&s.remote_dns, &s.direct_dns);
-    let tcp_remote = tcp_remote_dns(&s.remote_dns);
-    let dns_servers = vec![
+    let mut dns_servers = vec![
         dns_server(&s.remote_dns,"remote","proxy")?,
         dns_server(&s.direct_dns,"direct","direct")?,
-        dns_server(&backup_remote,"remote-backup","proxy")?,
-        dns_server(&tcp_remote,"remote-tcp","proxy")?,
     ];
-    append_dns_race_rules(&mut dns_rules);
+    if s.anti_dpi.fake_dns {
+        dns_servers.push(json!({"type":"fakeip","tag":"fakeip","inet4_range":"198.18.0.0/15"}));
+        dns_rules.push(json!({"query_type":["A","AAAA"],"action":"route","server":"fakeip"}));
+    }
     let mut config = json!({
         "log":{"level":log_level(s)},
         "experimental":{"clash_api":{"external_controller":format!("127.0.0.1:{stats_port}")}},
@@ -146,36 +142,6 @@ fn append_privacy_rules(rules: &mut Vec<Value>, s: &Settings) {
     }
 }
 
-fn backup_remote_dns(primary: &str, direct_dns: &str) -> String {
-    let direct_ip = dns_ip(direct_dns);
-    if primary.contains("1.1.1.1") || primary.contains("cloudflare") {
-        if direct_ip.as_deref() == Some("8.8.8.8") {
-            "https://1.0.0.1/dns-query".into()
-        } else {
-            "https://8.8.8.8/dns-query".into()
-        }
-    } else {
-        "https://1.1.1.1/dns-query".into()
-    }
-}
-
-fn tcp_remote_dns(primary: &str) -> String {
-    if primary.contains("1.1.1.1") || primary.contains("cloudflare") {
-        "tcp://1.1.1.1:53".into()
-    } else {
-        "tcp://8.8.8.8:53".into()
-    }
-}
-
-fn append_dns_race_rules(rules: &mut Vec<Value>) {
-    rules.push(json!({"action":"evaluate","server":"remote","tag":"eval-remote"}));
-    rules.push(json!({"action":"evaluate","server":"remote-backup","tag":"eval-backup"}));
-    rules.push(json!({"action":"evaluate","server":"remote-tcp","tag":"eval-tcp"}));
-    rules.push(json!({"match_response":"eval-remote","action":"route","server":"remote","race":true}));
-    rules.push(json!({"match_response":"eval-backup","action":"route","server":"remote-backup","race":true}));
-    rules.push(json!({"match_response":"eval-tcp","action":"route","server":"remote-tcp","race":true}));
-}
-
 fn append_bypass(
     route: &mut Value,
     rules: &mut Vec<Value>,
@@ -207,9 +173,10 @@ fn log_level(s: &Settings) -> &str {
     }
 }
 
-fn tun_inbound() -> Value {
+fn tun_inbound(interface_name: &str) -> Value {
     json!({
-        "type":"tun","tag":"tun-in","address":["172.19.0.1/30"],
+        "type":"tun","tag":"tun-in","interface_name":interface_name,
+        "address":["172.19.0.1/30"],
         "auto_route":true,"strict_route":true,"stack":"mixed"
     })
 }
@@ -261,7 +228,7 @@ pub fn tun_helper_with(
         .map(|ip| format!("{ip}/{}", if ip.is_ipv4() {32} else {128})).collect();
     let direct_dns = s.direct_dns.parse::<IpAddr>().map(|ip| ip.to_string())
         .unwrap_or_else(|_| "8.8.8.8".into());
-    let mut inbound = tun_inbound();
+    let mut inbound = tun_inbound(&super::unique_tun_name());
     inbound["route_exclude_address"] = json!(server_cidrs);
     let mut dns_rules = Vec::new();
     if !server_host.is_empty() && server_host.parse::<IpAddr>().is_err() {
@@ -270,11 +237,8 @@ pub fn tun_helper_with(
     dns_rules.push(json!({
         "domain_suffix":["local","localhost"],"action":"route","server":"direct"
     }));
-    if !entries.suffixes.is_empty() {
-        dns_rules.push(json!({"domain_suffix":entries.suffixes,"action":"route","server":"direct"}));
-    }
-    if !entries.full.is_empty() {
-        dns_rules.push(json!({"domain":entries.full,"action":"route","server":"direct"}));
+    if !entries.suffixes.is_empty() || !entries.full.is_empty() {
+        dns_rules.push(json!({"rule_set":["bypass"],"action":"route","server":"direct"}));
     }
     if crate::rules::legacy_iran(s, entries) {
         dns_rules.push(json!({"domain_suffix":["ir"],"action":"route","server":"direct"}));
@@ -311,18 +275,15 @@ pub fn tun_helper_with(
     } else {
         s.remote_dns.as_str()
     };
-    let remote_backup = backup_remote_dns(remote_dns, &direct_dns);
-    let remote_tcp = tcp_remote_dns(remote_dns);
-    let servers = vec![
+    let mut servers = vec![
         dns_server(remote_dns, "remote", "proxy")
             .unwrap_or_else(|_| json!({"type":"https","tag":"remote","server":"1.1.1.1","detour":"proxy"})),
         json!({"type":"udp","tag":"direct","server":direct_dns}),
-        dns_server(&remote_backup, "remote-backup", "proxy")
-            .unwrap_or_else(|_| json!({"type":"https","tag":"remote-backup","server":"8.8.8.8","detour":"proxy"})),
-        dns_server(&remote_tcp, "remote-tcp", "proxy")
-            .unwrap_or_else(|_| json!({"type":"tcp","tag":"remote-tcp","server":"1.1.1.1","detour":"proxy"})),
     ];
-    append_dns_race_rules(&mut dns_rules);
+    if s.anti_dpi.fake_dns {
+        servers.push(json!({"type":"fakeip","tag":"fakeip","inet4_range":"198.18.0.0/15"}));
+        dns_rules.push(json!({"query_type":["A","AAAA"],"action":"route","server":"fakeip"}));
+    }
 
     let config = json!({
         "log":{"level":log_level(s)},
@@ -382,7 +343,7 @@ fn dns_server(address: &str, tag: &str, detour: &str) -> Result<Value> {
     Ok(value)
 }
 
-fn outbound(p: &Profile, protocol: Protocol) -> Result<Value> {
+fn outbound(p: &Profile, protocol: Protocol, s: &Settings) -> Result<Value> {
     if protocol == Protocol::Wireguard {
         if !p.reserved.is_empty() && p.reserved.len() != 3 {
             bail!("WireGuard reserved must contain exactly three bytes");
@@ -487,7 +448,7 @@ fn outbound(p: &Profile, protocol: Protocol) -> Result<Value> {
         if matches!(protocol, Protocol::Socks | Protocol::Shadowsocks | Protocol::Ssh) {
             bail!("sing-box {:?} outbound does not support native TLS", protocol);
         }
-        out["tls"] = tls(p)?;
+        out["tls"] = tls(p, s)?;
     }
     if matches!(protocol, Protocol::Vmess | Protocol::Vless | Protocol::Trojan) {
         if let Some(transport) = transport(p)? { out["transport"] = transport; }
@@ -497,16 +458,27 @@ fn outbound(p: &Profile, protocol: Protocol) -> Result<Value> {
     Ok(out)
 }
 
-fn tls(p: &Profile) -> Result<Value> {
+fn tls(p: &Profile, s: &Settings) -> Result<Value> {
     let mut tls = json!({"enabled":true,"insecure":p.tls.allow_insecure});
     let obj = tls.as_object_mut().context("TLS settings must be an object")?;
     put_nonempty(obj, "server_name", &p.tls.sni);
     if !p.tls.alpn.is_empty() { tls["alpn"] = json!(p.tls.alpn); }
-    if !p.tls.fingerprint.is_empty() || p.tls.security == Security::Reality {
+    let fp = if !p.tls.fingerprint.is_empty() {
+        p.tls.fingerprint.as_str()
+    } else if p.tls.security == Security::Reality {
+        "chrome"
+    } else {
+        s.anti_dpi.utls_fingerprint.trim()
+    };
+    if !fp.is_empty() {
         tls["utls"] = json!({
             "enabled":true,
-            "fingerprint":if p.tls.fingerprint.is_empty() {"chrome"} else {&p.tls.fingerprint}
+            "fingerprint":fp
         });
+    }
+    if s.anti_dpi.tls_fragment && p.tls.security == Security::Tls {
+        tls["fragment"] = json!(true);
+        tls["fragment_fallback_delay"] = json!("500ms");
     }
     if p.tls.security == Security::Reality {
         tls["reality"] = json!({
@@ -595,6 +567,22 @@ mod tests {
             assert_eq!(helper["route"]["rules"][2]["process_name"], json!(["xray.exe","xray"]));
             assert!(helper["route"]["rule_set"][0]["path"].as_str().expect("path")
                 .contains("sing-box-tun"));
+            // Bypass domains in DNS rules must reference the shared rule_set
+            // rather than inlining tens of thousands of domain strings.
+            assert!(
+                v["dns"]["rules"]
+                    .as_array()
+                    .expect("dns rules")
+                    .iter()
+                    .any(|r| r["rule_set"] == json!(["bypass"]) && r["server"] == "direct")
+            );
+            assert!(
+                helper["dns"]["rules"]
+                    .as_array()
+                    .expect("helper dns rules")
+                    .iter()
+                    .any(|r| r["rule_set"] == json!(["bypass"]) && r["server"] == "direct")
+            );
         }
     }
 
@@ -627,6 +615,21 @@ mod tests {
         let v = config(&p[4], &s).expect("Hysteria2");
         assert_eq!(v["outbounds"][0]["type"], "hysteria2");
         assert_eq!(v["outbounds"][0]["obfs"]["type"], "salamander");
+    }
+
+    #[test]
+    fn tun_interface_name_is_fresh_for_every_spawn() {
+        let s = Settings { mode: ProxyMode::Tun, ..Settings::default() };
+        let first = config(&samples()[0], &s).expect("first");
+        let second = config(&samples()[0], &s).expect("second");
+        let name1 = first["inbounds"][1]["interface_name"].as_str().expect("interface name");
+        let name2 = second["inbounds"][1]["interface_name"].as_str().expect("interface name");
+        assert!(name1.starts_with("EasyVpn"));
+        assert!(name1.len() <= 15 && name1.chars().all(|c| c.is_ascii_alphanumeric()));
+        assert_ne!(name1, name2, "retries must not reuse a possibly stale Wintun name");
+        let helper = helper(&s, 10808, "server.example", &[]);
+        let helper_name = helper["inbounds"][0]["interface_name"].as_str().expect("helper name");
+        assert!(helper_name.starts_with("EasyVpn"));
     }
 
     #[test]
@@ -778,7 +781,7 @@ mod tests {
             let ip = host.trim_matches(['[', ']']).parse().expect("server IP");
             let v = helper(&Settings::default(), 10808, host, &[ip]);
             let rules = v["dns"]["rules"].as_array().expect("DNS rules");
-            assert_eq!(rules.len(), 7);
+            assert_eq!(rules.len(), 1);
             assert!(rules.iter().all(|rule| rule.get("domain").is_none()));
             assert_eq!(rules[0]["server"], "direct");
             assert_eq!(
@@ -1018,6 +1021,28 @@ mod tests {
             "sing-box helper check failed: stdout={}, stderr={}",
             stdout2,
             stderr2
+        );
+
+        // Also test FakeDNS + TLS Fragment against real sing-box binary.
+        let mut dpi_settings = settings.clone();
+        dpi_settings.anti_dpi.fake_dns = true;
+        dpi_settings.anti_dpi.tls_fragment = true;
+        let dpi_cfg = config(profile, &dpi_settings).expect("generate anti-dpi config");
+        let dpi_path = temp_dir.join("easyvpn_test_singbox_dpi_check.json");
+        std::fs::write(&dpi_path, serde_json::to_string_pretty(&dpi_cfg).unwrap()).unwrap();
+        let output3 = std::process::Command::new(&exe)
+            .args(["check", "-c"])
+            .arg(&dpi_path)
+            .output()
+            .expect("run sing-box anti-dpi check");
+        let _ = std::fs::remove_file(&dpi_path);
+        let stderr3 = String::from_utf8_lossy(&output3.stderr);
+        let stdout3 = String::from_utf8_lossy(&output3.stdout);
+        assert!(
+            output3.status.success(),
+            "sing-box anti-dpi check failed: stdout={}, stderr={}",
+            stdout3,
+            stderr3
         );
     }
 }

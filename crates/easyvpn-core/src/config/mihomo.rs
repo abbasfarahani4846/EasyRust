@@ -121,7 +121,8 @@ pub fn build_with(p: &Profile, s: &Settings, entries: &RuleEntries) -> Result<Va
     if tun {
         config["find-process-mode"] = json!("always");
         config["tun"] = json!({
-            "enable":true,"stack":"mixed","auto-route":true,
+            "enable":true,"device":super::unique_tun_name(),
+            "stack":"mixed","auto-route":true,
             "auto-detect-interface":true,"dns-hijack":["any:53"]
         });
     }
@@ -491,6 +492,10 @@ mod tests {
         assert_eq!(v["dns"]["nameserver"][0], format!("{}#proxy", s.remote_dns));
         assert_eq!(v["dns"]["nameserver-policy"]["+.ir"][0], format!("{}#DIRECT", s.direct_dns));
         assert_eq!(v["tun"]["dns-hijack"][0], "any:53");
+        let device = v["tun"]["device"].as_str().expect("tun device name");
+        assert!(device.starts_with("EasyVpn"));
+        let v2 = config(&samples()[0], &s).expect("second configuration");
+        assert_ne!(device, v2["tun"]["device"].as_str().expect("second device name"));
 
         let mut s = Settings { routing: RoutingMode::Global, ..Settings::default() };
         s.privacy.block_webrtc = false;

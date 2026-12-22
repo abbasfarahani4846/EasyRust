@@ -55,6 +55,15 @@ pub fn file_name(core: CoreKind) -> &'static str {
     }
 }
 
+/// Fresh TUN adapter name for every spawn attempt. On Windows 10 a stale
+/// Wintun device node can survive an unclean exit and still reserve the old
+/// name even though it is hidden from `net.Interfaces()`; reusing `tun0` then
+/// fails with "Cannot create a file when that file already exists". A unique
+/// alphanumeric name per attempt (including retries) avoids that collision.
+pub(crate) fn unique_tun_name() -> String {
+    format!("EasyVpn{:08x}", rand::random::<u32>())
+}
+
 pub(crate) fn run_dir(name: &str) -> std::path::PathBuf {
     let path = crate::store::data_dir().join("run").join(name);
     // Generated configs use absolute paths because Xray's working directory is

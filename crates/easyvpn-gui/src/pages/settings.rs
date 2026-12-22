@@ -359,8 +359,98 @@ pub fn show(app: &mut App, ui: &mut Ui, ctx: &Context) {
             ui.add_enabled_ui(editable, |ui| {
                 ui.label(RichText::new("Remote DNS").size(12.0_f32).color(theme::MUTED));
                 theme::input(ui, &mut app.store.settings.remote_dns, "https://1.1.1.1/dns-query");
+                ui.horizontal_wrapped(|ui| {
+                    for preset in easyvpn_core::dns::REMOTE_PRESETS {
+                        let active = app.store.settings.remote_dns.trim().eq_ignore_ascii_case(preset.address);
+                        if theme::chip(ui, preset.label, active).clicked() {
+                            app.store.settings.remote_dns = preset.address.into();
+                        }
+                    }
+                });
+                theme::divider(ui);
                 ui.label(RichText::new("Direct DNS").size(12.0_f32).color(theme::MUTED));
-                theme::input(ui, &mut app.store.settings.direct_dns, "8.8.8.8");
+                theme::input(ui, &mut app.store.settings.direct_dns, "localhost");
+                ui.horizontal_wrapped(|ui| {
+                    for preset in easyvpn_core::dns::DIRECT_PRESETS {
+                        let active = app.store.settings.direct_dns.trim().eq_ignore_ascii_case(preset.address);
+                        if theme::chip(ui, preset.label, active).clicked() {
+                            app.store.settings.direct_dns = preset.address.into();
+                        }
+                    }
+                });
+                theme::divider(ui);
+                theme::settings_row(
+                    ui,
+                    "Auto-fallback DNS on failure",
+                    Some("Automatically test multiple well-known DNS & anti-DPI options in the background if a server fails to verify"),
+                    |ui| {
+                        theme::toggle(ui, &mut app.store.settings.anti_dpi.auto_dns_fallback);
+                    },
+                );
+            });
+            if !editable {
+                ui.label(RichText::new("Managed by your configuration").size(11.0_f32).color(theme::MUTED));
+            }
+        });
+
+        theme::section(ui, "ANTI-DPI & CENSORSHIP BYPASS");
+        theme::card_frame().show(ui, |ui| {
+            ui.set_min_width((ui.available_width() - 1.0_f32).max(0.0_f32));
+            ui.add_enabled_ui(editable, |ui| {
+                theme::settings_row(
+                    ui,
+                    "FakeDNS",
+                    Some("Return synthetic 198.18.0.0/15 IPs locally so real destination IPs & DNS queries stay hidden"),
+                    |ui| {
+                        theme::toggle(ui, &mut app.store.settings.anti_dpi.fake_dns);
+                    },
+                );
+                theme::divider(ui);
+                theme::settings_row(
+                    ui,
+                    "TLS Fragment",
+                    Some("Split TLS ClientHello SNI packets into small randomized chunks to bypass strict DPI"),
+                    |ui| {
+                        theme::toggle(ui, &mut app.store.settings.anti_dpi.tls_fragment);
+                    },
+                );
+                if app.store.settings.anti_dpi.tls_fragment && app.store.settings.core == CoreKind::Xray {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new("Length (bytes)").size(11.0_f32).color(theme::MUTED));
+                            theme::input(ui, &mut app.store.settings.anti_dpi.fragment_length, "10-30");
+                        });
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new("Interval (ms)").size(11.0_f32).color(theme::MUTED));
+                            theme::input(ui, &mut app.store.settings.anti_dpi.fragment_interval, "10-20");
+                        });
+                    });
+                }
+                theme::divider(ui);
+                theme::settings_row(
+                    ui,
+                    "DPI Noise Packets",
+                    Some("Send randomized decoy noise packets before handshakes (Xray)"),
+                    |ui| {
+                        theme::toggle(ui, &mut app.store.settings.anti_dpi.dpi_noise);
+                    },
+                );
+                theme::divider(ui);
+                ui.label(RichText::new("Default TLS Fingerprint (uTLS)").size(12.0_f32).color(theme::MUTED));
+                ui.horizontal_wrapped(|ui| {
+                    for (label, value) in [
+                        ("Chrome", "chrome"),
+                        ("Firefox", "firefox"),
+                        ("Safari", "safari"),
+                        ("Randomized", "randomized"),
+                        ("Off", ""),
+                    ] {
+                        let active = app.store.settings.anti_dpi.utls_fingerprint.trim().eq_ignore_ascii_case(value);
+                        if theme::chip(ui, label, active).clicked() {
+                            app.store.settings.anti_dpi.utls_fingerprint = value.into();
+                        }
+                    }
+                });
             });
             if !editable {
                 ui.label(RichText::new("Managed by your configuration").size(11.0_f32).color(theme::MUTED));
@@ -370,6 +460,17 @@ pub fn show(app: &mut App, ui: &mut Ui, ctx: &Context) {
         theme::section(ui, "ADVANCED");
         theme::card_frame().show(ui, |ui| {
             ui.set_min_width((ui.available_width() - 1.0_f32).max(0.0_f32));
+            if !mobile && cfg!(windows) {
+                theme::settings_row(
+                    ui,
+                    "Minimize to tray on close",
+                    Some("Hide to the system tray instead of disconnecting when closing the window"),
+                    |ui| {
+                        theme::toggle(ui, &mut app.store.settings.minimize_to_tray);
+                    },
+                );
+                theme::divider(ui);
+            }
             ui.add_enabled_ui(editable, |ui| {
                 theme::settings_row(ui, "Allow LAN", Some("Expose the local proxy to your network"), |ui| {
                     theme::toggle(ui, &mut app.store.settings.allow_lan);

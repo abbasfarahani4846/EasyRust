@@ -19,7 +19,10 @@ pub fn build_with(p: &Profile, s: &Settings, entries: &RuleEntries) -> Result<Va
     let protocol = validate(CoreKind::Xray, p, s)?;
     let http_port = s.mixed_port.checked_add(1).context("Xray HTTP port overflows u16")?;
     let stats_port = s.mixed_port.checked_add(2).context("stats port overflows u16")?;
-    let proxy = outbound(p, protocol)?;
+    let use_fragment_dialer = (s.anti_dpi.tls_fragment || s.anti_dpi.dpi_noise)
+        && !matches!(protocol, Protocol::Wireguard | Protocol::Custom)
+        && !matches!(p.transport.network, Network::Kcp | Network::Quic);
+    let proxy = outbound(p, protocol, s, use_fragment_dialer)?;
     let mut rules = Vec::new();
     // Bootstrap exceptions are infrastructure, not user traffic.
     // Scope direct DNS strictly to Xray's own DNS inbound and the exact port of
@@ -119,6 +122,10 @@ pub fn build_with(p: &Profile, s: &Settings, entries: &RuleEntries) -> Result<Va
     if legacy {
         direct_domains.push("domain:ir".into());
     }
+    let mut server_and_ir_domains = vec![format!("full:{}", p.address)];
+    if legacy {
+        server_and_ir_domains.push("domain:ir".into());
+    }
     let backup_remote = if s.remote_dns.contains("1.1.1.1") || s.remote_dns.contains("cloudflare") {
         if direct_ip.as_deref() == Some("8.8.8.8") {
             "https://1.0.0.1/dns-query"
@@ -128,21 +135,76 @@ pub fn build_with(p: &Profile, s: &Settings, entries: &RuleEntries) -> Result<Va
     } else {
         "https://1.1.1.1/dns-query"
     };
-    let servers = json!([
-        {"address":s.direct_dns,"domains":direct_domains,"skipFallback":true},
-        {"address":backup_direct_ip,"domains":direct_domains,"skipFallback":true},
-        {"address":s.remote_dns},
-        {"address":backup_remote}
-    ]);
+    // Put OS/ISP DNS ("localhost") first for bypass domains and the VPN server
+    // hostname: Iranian ISPs and mobile carriers frequently block UDP 8.8.8.8:53
+    // while allowing ISP DNS. Keeping the large bypass list on a single server
+    // also halves Xray's config size and startup memory on mobile devices.
+    // `skipFallback: true` ensures foreign domains never leak to local/direct DNS.
+    let mut dns_servers = vec![
+        json!({"address":"localhost","domains":direct_domains,"skipFallback":true}),
+        json!({"address":s.direct_dns,"domains":server_and_ir_domains,"skipFallback":true}),
+        json!({"address":backup_direct_ip,"domains":[format!("full:{}", p.address)],"skipFallback":true}),
+    ];
+    if s.anti_dpi.fake_dns {
+        dns_servers.push(json!("fakedns"));
+    }
+    dns_servers.push(json!({"address":s.remote_dns}));
+    dns_servers.push(json!({"address":backup_remote}));
+    let servers = Value::Array(dns_servers);
     let sniffing = json!({
-        "enabled":true,"destOverride":["http","tls","quic"],"routeOnly":true
+        "enabled":true,
+        "destOverride": if s.anti_dpi.fake_dns {
+            json!(["http","tls","quic","fakedns"])
+        } else {
+            json!(["http","tls","quic"])
+        },
+        "routeOnly":true
     });
     let has_ip_rules = s.routing != RoutingMode::Global
         || legacy
         || !entries.cidrs.is_empty()
         || s.rules.iter().any(|r| r.enabled && r.kind == RuleKind::IpCidr && !r.value.trim().is_empty());
     let domain_strategy = if has_ip_rules { "IPIfNonMatch" } else { "AsIs" };
-    Ok(json!({
+    let mut outbounds = vec![
+        proxy,
+        json!({"tag":"direct","protocol":"freedom","settings":{},"streamSettings":{"sockopt":{"domainStrategy":"UseIPv4"}}}),
+        json!({"tag":"block","protocol":"blackhole","settings":{}}),
+    ];
+    if use_fragment_dialer {
+        let mut frag_settings = serde_json::Map::new();
+        if s.anti_dpi.tls_fragment {
+            let packets = if p.tls.security == Security::Tls { "tlshello" } else { "1-3" };
+            let length = if s.anti_dpi.fragment_length.trim().is_empty() {
+                "10-30"
+            } else {
+                s.anti_dpi.fragment_length.trim()
+            };
+            let interval = if s.anti_dpi.fragment_interval.trim().is_empty() {
+                "10-20"
+            } else {
+                s.anti_dpi.fragment_interval.trim()
+            };
+            frag_settings.insert(
+                "fragment".into(),
+                json!({"packets":packets,"length":length,"interval":interval}),
+            );
+        }
+        if s.anti_dpi.dpi_noise {
+            frag_settings.insert(
+                "noises".into(),
+                json!([{"type":"rand","packet":"10-20","delay":"10-16"}]),
+            );
+        }
+        outbounds.push(json!({
+            "tag":"fragment",
+            "protocol":"freedom",
+            "settings": Value::Object(frag_settings),
+            "streamSettings":{
+                "sockopt":{"domainStrategy":"UseIPv4","tcpKeepAliveIdle":30,"tcpNoDelay":true}
+            }
+        }));
+    }
+    let mut cfg = json!({
         "log":{"loglevel":s.log_level},
         "stats":{},
         "policy":{
@@ -164,16 +226,16 @@ pub fn build_with(p: &Profile, s: &Settings, entries: &RuleEntries) -> Result<Va
             {"tag":"http-in","listen":listen(s),"port":http_port,
              "protocol":"http","settings":{},"sniffing":sniffing}
         ],
-        "outbounds":[
-            proxy,
-            {"tag":"direct","protocol":"freedom","settings":{},"streamSettings":{"sockopt":{"domainStrategy":"UseIPv4"}}},
-            {"tag":"block","protocol":"blackhole","settings":{}}
-        ],
+        "outbounds": outbounds,
         "routing":{"domainStrategy":domain_strategy,"rules":rules}
-    }))
+    });
+    if s.anti_dpi.fake_dns {
+        cfg["fakedns"] = json!([{"ipPool":"198.18.0.0/15","poolSize":65535}]);
+    }
+    Ok(cfg)
 }
 
-fn outbound(p: &Profile, protocol: Protocol) -> Result<Value> {
+fn outbound(p: &Profile, protocol: Protocol, s: &Settings, use_fragment_dialer: bool) -> Result<Value> {
     let (name, settings) = match protocol {
         Protocol::Vmess => ("vmess", json!({"vnext":[{
             "address":p.address,"port":p.port,
@@ -233,11 +295,11 @@ fn outbound(p: &Profile, protocol: Protocol) -> Result<Value> {
     };
     Ok(json!({
         "tag":"proxy","protocol":name,"settings":settings,
-        "streamSettings":stream(p)?,"mux":{"enabled":false}
+        "streamSettings":stream(p, s, use_fragment_dialer)?,"mux":{"enabled":false}
     }))
 }
 
-fn stream(p: &Profile) -> Result<Value> {
+fn stream(p: &Profile, s: &Settings, use_fragment_dialer: bool) -> Result<Value> {
     let t = &p.transport;
     let mut stream = json!({
         "network":match t.network {
@@ -255,7 +317,12 @@ fn stream(p: &Profile) -> Result<Value> {
             let mut tls = json!({"allowInsecure":p.tls.allow_insecure});
             let obj = tls.as_object_mut().context("TLS settings must be an object")?;
             put_nonempty(obj, "serverName", &p.tls.sni);
-            put_nonempty(obj, "fingerprint", &p.tls.fingerprint);
+            let fp = if !p.tls.fingerprint.is_empty() {
+                p.tls.fingerprint.as_str()
+            } else {
+                s.anti_dpi.utls_fingerprint.trim()
+            };
+            put_nonempty(obj, "fingerprint", fp);
             if !p.tls.alpn.is_empty() { tls["alpn"] = json!(p.tls.alpn); }
             stream["tlsSettings"] = tls;
         }
@@ -328,11 +395,15 @@ fn stream(p: &Profile) -> Result<Value> {
     }
     // Keep TCP connections alive through NAT/firewalls and disable Nagle buffering.
     if !matches!(t.network, Network::Kcp | Network::Quic) {
-        stream["sockopt"] = json!({
+        let mut sockopt = json!({
             "tcpKeepAliveIdle": 30,
             "tcpKeepAliveInterval": 15,
             "tcpNoDelay": true
         });
+        if use_fragment_dialer {
+            sockopt["dialerProxy"] = json!("fragment");
+        }
+        stream["sockopt"] = sockopt;
     }
     Ok(stream)
 }
@@ -574,8 +645,16 @@ mod tests {
             routing: RoutingMode::BypassIran,
             ..Settings::default()
         };
-        for (name, profile) in [("xhttp", &xhttp_profile), ("reality", &reality_profile)] {
-            let cfg = config(profile, &settings).expect("generate xray config");
+        let mut anti_dpi_settings = settings.clone();
+        anti_dpi_settings.anti_dpi.fake_dns = true;
+        anti_dpi_settings.anti_dpi.tls_fragment = true;
+        anti_dpi_settings.anti_dpi.dpi_noise = true;
+        for (name, profile, cfg_settings) in [
+            ("xhttp", &xhttp_profile, &settings),
+            ("reality", &reality_profile, &settings),
+            ("anti_dpi", &xhttp_profile, &anti_dpi_settings),
+        ] {
+            let cfg = config(profile, cfg_settings).expect("generate xray config");
             let cfg_path = std::env::temp_dir().join(format!("easyvpn_test_xray_{name}.json"));
             std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
             let output = std::process::Command::new(&exe)

@@ -265,6 +265,40 @@ impl Default for PrivacySettings {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AntiDpiSettings {
+    /// Automatically test curated fallback DNS servers (and TLS Fragment / FakeDNS)
+    /// in the background if initial connection verification fails.
+    pub auto_dns_fallback: bool,
+    /// Enable FakeDNS (198.18.0.0/15) to avoid local DNS poisoning and hide destination IPs.
+    pub fake_dns: bool,
+    /// Split TLS ClientHello SNI packets into small randomized fragments to defeat DPI.
+    pub tls_fragment: bool,
+    /// Fragment packet byte length range (e.g. "10-30").
+    pub fragment_length: String,
+    /// Fragment delay range in milliseconds (e.g. "10-20").
+    pub fragment_interval: String,
+    /// Send randomized decoy noise packets before handshakes (Xray freedom dialer).
+    pub dpi_noise: bool,
+    /// Default uTLS browser fingerprint applied when a TLS profile leaves fingerprint empty.
+    pub utls_fingerprint: String,
+}
+
+impl Default for AntiDpiSettings {
+    fn default() -> Self {
+        Self {
+            auto_dns_fallback: true,
+            fake_dns: false,
+            tls_fragment: false,
+            fragment_length: "10-30".into(),
+            fragment_interval: "10-20".into(),
+            dpi_noise: false,
+            utls_fingerprint: "chrome".into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -286,6 +320,9 @@ pub struct Settings {
     pub bypass: crate::rules::BypassSettings,
     pub default_interface: Option<String>,
     pub privacy: PrivacySettings,
+    pub anti_dpi: AntiDpiSettings,
+    /// Hide the desktop window to the system tray instead of exiting when clicking Close (X).
+    pub minimize_to_tray: bool,
 }
 
 impl Default for Settings {
@@ -307,6 +344,8 @@ impl Default for Settings {
             bypass: crate::rules::BypassSettings::default(),
             default_interface: None,
             privacy: PrivacySettings::default(),
+            anti_dpi: AntiDpiSettings::default(),
+            minimize_to_tray: true,
         }
     }
 }
